@@ -1,0 +1,25 @@
+[Unit]
+Description=GigaChat Web Bridge API
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=gigachat
+Group=gigachat
+WorkingDirectory=/opt/gigachat-web-bridge
+StateDirectory=gigachat-web-bridge
+StateDirectoryMode=0700
+UMask=0077
+Environment=GIGACHAT_DATA_DIR=/var/lib/gigachat-web-bridge
+Environment=GIGACHAT_HEADLESS=1
+Environment=PLAYWRIGHT_BROWSERS_PATH=/var/lib/gigachat-web-bridge/browsers
+EnvironmentFile=-/etc/gigachat-web-bridge.env
+ExecStart=/usr/bin/node bridge.mjs
+Restart=on-failure
+RestartSec=3s
+KillMode=mixed
+TimeoutStopSec=40s
+
+[Install]
+WantedBy=multi-user.target

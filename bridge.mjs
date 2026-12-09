@@ -1,0 +1,814 @@
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join, normalize } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { chromium } from 'playwright';
+import TurndownService from 'turndown';
+import { openApiKeys } from './api-keys.mjs';
+import { createChatStore, HOME_URL, savedChatURL } from './chat-store.mjs';
+import { loadServerConfig } from './server-config.mjs';
+
+const MODEL = 'gigachat';
+const MODEL_INFO = { id: MODEL, object: 'model', created: 0, owned_by: 'gigachat-web' };
+const BODY_LIMIT = 4 * 1024 * 1024;
+const WEB_MESSAGE_LIMIT = 100_000;
+const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
+const ANSWER_IDLE_MS = 150_000;
+const COMPOSER = '#chat-input-textarea';
+const SEND = 'form button[aria-label="Отправить"]';
+const STOP = 'form :is(button[aria-label^="Остановить"], [data-testid="cancelBtn"]):visible';
+const ASSISTANT = '[data-testid="gigachatResponseMessage"], [data-message-id][class*="sc-91ee29ac-7"]';
+const ANSWER = '[data-message-copy-content]';
+const COPY = 'button[aria-label="Скопировать ответ"]';
+const ROLES = new Map([
+  ['system', 'Инструкции'], ['developer', 'Инструкции'],
+  ['user', 'Пользователь'], ['assistant', 'Ассистент'],
+  ['tool', 'Результат инструмента OpenCode'],
+]);
+const markdown = new TurndownService({ codeBlockStyle: 'fenced', headingStyle: 'atx' });
+markdown.remove(['button', 'script', 'style', 'svg']);
+
+class BridgeError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+class ChatUnavailable extends Error {}
+
+function loginRequired() {
+  return new BridgeError(403, 'Войди в ГигаЧат в Chromium. На сервере используй npm run login с тем же профилем.');
+}
+
+async function needsLogin(page) {
+  const url = new URL(page.url());
+  return url.origin !== HOME_URL.origin || url.pathname === '/oidc-result'
+    || await page.locator('[data-testid="authBlockLoginBtn"]:visible').first().isVisible()
+    || await page.getByRole('button', { name: 'Войти', exact: true }).first().isVisible();
+}
+
+async function readAnswer(page, previousCount, signal) {
+  const messages = page.locator(ASSISTANT);
+  const message = messages.last();
+  const stop = page.locator(STOP).first();
+  let previous = '';
+  let lastActivity = Date.now();
+  let wasGenerating = false;
+
+  for (;;) {
+    signal.throwIfAborted();
+    if (await needsLogin(page)) throw loginRequired();
+
+    const generating = await stop.isVisible();
+    wasGenerating ||= generating;
+    const parts = await messages.count() > previousCount
+      ? await message.locator(ANSWER).evaluateAll(elements =>
+        elements.map(element => ({ html: element.innerHTML, plain: element.textContent })))
+      : [];
+    const html = parts.map(part => part.html).join('\n\n');
+    const now = Date.now();
+    if (generating || html !== previous) lastActivity = now;
+    previous = html;
+    const idle = now - lastActivity;
+    if (html && !generating && idle >= 1_000
+        && (wasGenerating || await message.locator(COPY).count())) {
+      const text = markdown.turndown(html).trim();
+      if (text) return { text, plain: parts.map(part => part.plain).join('\n\n') };
+    }
+    if (idle >= ANSWER_IDLE_MS) {
+      throw new BridgeError(422, 'ГигаЧат не показывает признаков генерации и не вернул готовый ответ.');
+    }
+    await delay(250, undefined, { signal });
+  }
+}
+
+export async function askGigachat(context, prompt, signal, chat, onSent) {
+  signal.throwIfAborted();
+  if (context.pages().some(page => new URL(page.url()).hostname === 'id.sber.ru')) throw loginRequired();
+  const needsPage = !chat?.page || chat.page.isClosed();
+  if (needsPage && chat?.snapshot && !chat.url) throw new ChatUnavailable();
+  const page = needsPage ? await context.newPage() : chat.page;
+  if (chat) chat.page = page;
+  const stop = page.locator(STOP).first();
+  let sent = false;
+  let cancellation;
+  const cancel = () => {
+    if (!chat) cancellation ??= page.close().catch(() => {});
+    else if (sent) cancellation ??= stop.click({ timeout: 1_500 }).catch(() => {});
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    const reopening = Boolean(chat?.url && savedChatURL(page.url()) !== chat.url);
+    if (needsPage || reopening || page.url() === 'about:blank') {
+      const navigation = await page.goto(chat?.url ?? HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      if (reopening && [404, 410].includes(navigation?.status())) throw new ChatUnavailable();
+    }
+    const input = page.locator(COMPOSER);
+    try {
+      await input.waitFor({ state: 'visible', timeout: 12_000 });
+    } catch (error) {
+      if (error.name !== 'TimeoutError') throw error;
+      if (await needsLogin(page)) throw loginRequired();
+      throw new BridgeError(422, 'Не нашёл поле ввода ГигаЧата. Проверь, что сайт открылся в Chromium.');
+    }
+    if (await needsLogin(page)) throw loginRequired();
+    if (reopening && savedChatURL(page.url()) !== chat.url) throw new ChatUnavailable();
+    if (reopening && chat.last) {
+      await page.locator(ASSISTANT).last().waitFor({ state: 'attached', timeout: 12_000 });
+    }
+    await stop.waitFor({ state: 'hidden', timeout: 12_000 });
+
+    const maxLength = await input.evaluate(element => element.maxLength);
+    if (maxLength >= 0 && prompt.length > maxLength) {
+      throw new BridgeError(413, `Веб-чат принимает до ${maxLength} символов за сообщение. Сократи запрос или начни новый сеанс.`);
+    }
+    await input.fill(prompt, { timeout: 8_000 });
+    if (await input.inputValue() !== prompt) {
+      throw new BridgeError(413, 'Веб-чат не принял сообщение целиком. Сократи запрос или начни новый сеанс.');
+    }
+    const previousCount = await page.locator(ASSISTANT).count();
+    signal.throwIfAborted();
+    try {
+      await page.locator(SEND).first().click({ timeout: 8_000 });
+    } catch (error) {
+      if (error.name !== 'TimeoutError') throw error;
+      if (await needsLogin(page)) throw loginRequired();
+      throw new BridgeError(422, 'Кнопка отправки в ГигаЧате недоступна. Проверь вкладку в Chromium.');
+    }
+    sent = true;
+    if (chat) chat.url = savedChatURL(page.url()) ?? chat.url;
+    await onSent?.();
+    if (signal.aborted) cancel();
+    return await readAnswer(page, previousCount, signal);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    if (cancellation) await cancellation;
+    if (chat && sent) chat.url = savedChatURL(page.url()) ?? chat.url;
+    if (!chat) await page.close().catch(() => {});
+  }
+}
+
+async function readRequest(request) {
+  if (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+    throw new BridgeError(415, 'Ожидается Content-Type: application/json.');
+  }
+  if (Number(request.headers['content-length']) > BODY_LIMIT) {
+    throw new BridgeError(413, 'Запрос к мосту слишком большой.');
+  }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > BODY_LIMIT) throw new BridgeError(413, 'Запрос к мосту слишком большой.');
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new BridgeError(400, 'Не удалось прочитать JSON запроса.');
+  }
+}
+
+function toolProtocolFor(body) {
+  const choice = body.tool_choice;
+  if (!Array.isArray(body.tools) || choice === 'none') return;
+  const selected = choice?.type === 'function' ? choice.function?.name : undefined;
+  if (choice && typeof choice === 'object' && typeof selected !== 'string') return;
+
+  const tools = new Map();
+  for (const tool of body.tools) {
+    if (tool?.type !== 'function') continue;
+    const { name, description, parameters } = tool.function ?? {};
+    if (typeof name !== 'string' || !name || (selected && name !== selected)) continue;
+    tools.set(name, { name, description, parameters });
+  }
+  if (tools.size) return { tools, nonce: randomUUID(), required: choice === 'required' || Boolean(selected) };
+}
+
+function messageText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content) && content.every(part => part?.type === 'text' && typeof part.text === 'string')) {
+    return content.map(part => part.text).join('\n');
+  }
+  throw new BridgeError(400, 'Браузерный мост принимает текстовые сообщения.');
+}
+
+function fingerprint(value) {
+  const json = JSON.stringify(value, (_, item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]));
+  });
+  return createHash('sha256').update(json).digest('hex');
+}
+
+function turnFrom(message) {
+  const role = ROLES.get(message?.role);
+  if (!role) throw new BridgeError(400, 'Неизвестная роль сообщения.');
+  const calls = message.role === 'assistant' && Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const content = messageText(message.content ?? (calls.length ? '' : undefined)).replace(/\r\n?/g, '\n');
+  const label = message.role === 'tool' && message.tool_call_id ? `${role} (${message.tool_call_id})` : role;
+  const text = calls.length ? `${content}\nЗапрос инструментов OpenCode: ${JSON.stringify(calls)}` : content;
+  const callKeys = calls.map(call => [call?.id, call?.function?.name, parseJson(call?.function?.arguments) ?? call?.function?.arguments]);
+  return {
+    role: message.role,
+    text,
+    display: `${label}:\n${text}`,
+    key: fingerprint([message.role, label, message.role === 'assistant' ? content.trim() : content, callKeys]),
+  };
+}
+
+function instructionBlock(text) {
+  const paragraphs = text.split('\n\n');
+  return { text, paragraphs, stamp: { hash: fingerprint(text), length: text.length, paragraphs: paragraphs.map(fingerprint) } };
+}
+
+function instructionChanges(current, previous = []) {
+  const changes = [];
+  for (const [index, { text, paragraphs, stamp }] of current.entries()) {
+    const before = previous[index];
+    if (stamp.hash === before?.hash) continue;
+    const label = `блок инструкций OpenCode ${index + 1}`;
+    if (before === undefined) {
+      changes.push(`Новый ${label}:\n${text}`);
+      continue;
+    }
+    if (text[before.length] === '\n' && fingerprint(text.slice(0, before.length)) === before.hash) {
+      changes.push(`Дополнение к блоку инструкций OpenCode ${index + 1}:\n${text.slice(before.length).trimStart()}`);
+      continue;
+    }
+
+    const oldParagraphs = before.paragraphs;
+    const newParagraphs = stamp.paragraphs;
+    let start = 0;
+    while (start < oldParagraphs.length && oldParagraphs[start] === newParagraphs[start]) start++;
+    let oldEnd = oldParagraphs.length;
+    let newEnd = newParagraphs.length;
+    while (oldEnd > start && newEnd > start && oldParagraphs[oldEnd - 1] === newParagraphs[newEnd - 1]) {
+      oldEnd--;
+      newEnd--;
+    }
+    const replacement = paragraphs.slice(start, newEnd).join('\n\n');
+    const update = oldEnd === start
+      ? `Дополнение: в ${label} добавлены абзацы с позиции ${start + 1}.`
+      : `Обновление: в ${label} прежние абзацы ${start + 1}–${oldEnd} больше не действуют.`;
+    changes.push(replacement ? `${update}\n${replacement}` : update);
+  }
+  for (let index = current.length; index < previous.length; index++) {
+    changes.push(`Блок инструкций OpenCode ${index + 1} больше не действует.`);
+  }
+  return changes;
+}
+
+function newTurns(turns, previous = []) {
+  const firstNew = turns.findIndex((turn, index) => turn.key !== previous[index]);
+  if (firstNew === -1) return [];
+  if (firstNew >= previous.length - 1) return turns.slice(firstNew);
+
+  // Compaction may replace the beginning of the transcript while retaining its last answer.
+  const anchor = turns.findLastIndex(turn => turn.key === previous.at(-1));
+  if (anchor < firstNew) return turns.slice(firstNew);
+  const known = new Set(previous);
+  return turns.filter((turn, index) => index > anchor || !known.has(turn.key));
+}
+
+function toolInstructions(protocol, catalogue, previous) {
+  if (!protocol) return previous ? ['Инструменты OpenCode недоступны для этого ответа.'] : [];
+  const example = JSON.stringify({ type: 'tool_call', nonce: protocol.nonce, name: null, arguments: null });
+  const known = new Map(previous);
+  const changed = catalogue.filter(([name, hash]) => hash !== known.get(name)).map(([name]) => protocol.tools.get(name));
+  const requirement = protocol.required ? 'Вызов инструмента обязателен.' : 'Если инструменты больше не нужны, ответь обычным текстом.';
+  if (previous) {
+    const removed = [...known.keys()].filter(name => !protocol.tools.has(name));
+    const instructions = [];
+    if (changed.length) instructions.push('Новые или обновлённые инструменты OpenCode:', ...changed.map(tool => JSON.stringify(tool)));
+    if (removed.length) instructions.push(`Сейчас недоступны: ${removed.join(', ')}.`);
+    instructions.push(`Для этого ответа используй текущий идентификатор вызова: ${JSON.stringify({ nonce: protocol.nonce })}. ${requirement}`);
+    return [instructions.join('\n')];
+  }
+  return [[
+    'Инструменты ниже выполняет OpenCode на компьютере пользователя. Ты запрашиваешь вызов текстом и получаешь его результат в следующем сообщении.',
+    'Доступные инструменты OpenCode и схемы аргументов:',
+    ...changed.map(tool => JSON.stringify(tool)),
+    'Для вызова верни только один блок JSON этого формата:',
+    '```json',
+    example,
+    '```',
+    'Укажи name из списка и объект arguments по его схеме. Сохрани nonce. Вызывай по одному инструменту, следующий шаг делай после результата.',
+    'Когда нужно выполнить действие, запроси инструмент, не ограничивайся советом. Подтверждай выполнение по полученному результату.',
+    requirement,
+    'JSON вызова всегда помещай между отдельными строками ```json и ```. Вне блока сайт меняет кавычки и формат вызова ломается.',
+  ].join('\n')];
+}
+
+function withReminder(prompt, reminder) {
+  return reminder ? `${reminder}\n\n${prompt}` : prompt;
+}
+
+function makePrompt(body, chat, reminder) {
+  if (body?.model !== MODEL) throw new BridgeError(404, 'Выбери модель gigachat.');
+  if (body.n != null && body.n !== 1) throw new BridgeError(400, 'Мост возвращает один вариант ответа: n=1.');
+  if (!Array.isArray(body.messages) || !body.messages.some(message => message?.role === 'user')) {
+    throw new BridgeError(400, 'В запросе должно быть сообщение пользователя.');
+  }
+  const instructions = [];
+  const turns = [];
+  for (const message of body.messages) {
+    const turn = turnFrom(message);
+    if (turn.role === 'system' || turn.role === 'developer') instructions.push(instructionBlock(turn.text.trim()));
+    else turns.push(turn);
+  }
+  if (turns.length === 1 && !turns[0].text.trim()) throw new BridgeError(400, 'Пустое сообщение.');
+
+  const previous = chat?.snapshot;
+  const protocol = toolProtocolFor(body);
+  const catalogue = protocol && [...protocol.tools].map(([name, tool]) => [name, fingerprint(tool)]);
+  const snapshot = { instructions: instructions.map(block => block.stamp), turns: turns.map(turn => turn.key), tools: catalogue };
+  const requestKey = chat && fingerprint([snapshot.instructions, snapshot.turns, Object.fromEntries(catalogue ?? []), protocol?.required]);
+  if (chat?.last && chat.last.requestKey === requestKey) return { cached: chat.last.result };
+
+  const updates = instructionChanges(instructions, previous?.instructions);
+  const tools = toolInstructions(protocol, catalogue, previous?.tools);
+  const added = newTurns(turns, previous?.turns);
+  const latest = turns.findLast(turn => turn.role === 'user' || turn.role === 'tool');
+  let task = '';
+  if (latest.role === 'tool') task = 'Продолжи задачу с учётом результата инструмента. Не повторяй уже выполненное действие.';
+  else if (added.length === 0) task = 'Ответь ещё раз на последнюю реплику пользователя.';
+  else if (added.length > 1) task = 'Ответь на последнюю реплику пользователя.';
+  const format = dialogue => withReminder([...updates, ...dialogue, task, ...tools].filter(Boolean).join('\n\n'), reminder);
+  const dialogue = added.length === 1 && added[0].role === 'user' && updates.length === 0
+    ? [added[0].text] : added.map(turn => turn.display);
+  let prompt = format(dialogue);
+
+  // On first use of an existing OpenCode session, copy only as much old history as the web composer accepts.
+  if (chat && !previous && prompt.length > WEB_MESSAGE_LIMIT) {
+    const start = turns.findLastIndex(turn => turn.role === 'user');
+    if (start > 0) {
+      const note = 'Ранние реплики этой сессии опущены. Ниже — недавний контекст.';
+      const recent = dialogue.slice(start);
+      let size = format([note, ...recent]).length;
+      for (let index = start - 1; index >= 0; index--) {
+        size += dialogue[index].length + 2;
+        if (size > WEB_MESSAGE_LIMIT) break;
+        recent.unshift(dialogue[index]);
+      }
+      prompt = format([note, ...recent]);
+    }
+  }
+  return { prompt, protocol, snapshot, requestKey };
+}
+
+function withoutJsonLabel(text) {
+  return text.trim().replace(/^(?:json\b|`json`|\*\*json\*\*)\s*:?\s*(?=[{`~])/i, '');
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseToolCall(answer, protocol, plain = answer) {
+  if (!protocol) return;
+  const text = withoutJsonLabel(answer);
+  const fenced = /^(`{3,}|~{3,})[ \t]*[\w.+#-]*[ \t]*\r?\n([\s\S]+?)\r?\n\1$/i.exec(text);
+  // For a bare reply, DOM text avoids escapes added when converting to Markdown.
+  const payload = fenced?.[2] ?? withoutJsonLabel(plain);
+  const action = parseJson(payload);
+  if (action?.type !== 'tool_call') {
+    if (action === undefined && payload.startsWith('{') && payload.includes(protocol.nonce) && /\btool\\?_call\b/.test(payload)) {
+      throw new BridgeError(422, 'Сайт исказил JSON вызова инструмента.');
+    }
+    if (protocol.required) throw new BridgeError(422, 'ГигаЧат не вернул обязательный вызов инструмента.');
+    return;
+  }
+  if (action.nonce !== protocol.nonce) {
+    if (protocol.required || (protocol.tools.has(action.name) && Object.hasOwn(action, 'arguments'))) {
+      throw new BridgeError(422, 'ГигаЧат вернул неверный идентификатор вызова инструмента.');
+    }
+    return;
+  }
+
+  const tool = protocol.tools.get(action.name);
+  if (!tool) throw new BridgeError(422, 'ГигаЧат запросил инструмент, который OpenCode не выдал для этого запроса.');
+  const args = typeof action.arguments === 'string' ? parseJson(action.arguments) : action.arguments;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new BridgeError(422, 'ГигаЧат вернул неверные аргументы инструмента: ожидался объект JSON.');
+  }
+
+  const properties = tool.parameters?.properties;
+  const fileWrite = tool.name === 'write' && properties?.path?.type === 'string' && properties?.content?.type === 'string';
+  if (fileWrite && (typeof args.path !== 'string' || !args.path.trim() || args.path.includes('\0') || typeof args.content !== 'string')) {
+    throw new BridgeError(422, 'ГигаЧат вернул неверные аргументы для write. Нужны путь и текст файла.');
+  }
+  return {
+    id: `call_${randomUUID().replaceAll('-', '')}`,
+    type: 'function',
+    function: { name: tool.name, arguments: JSON.stringify(fileWrite ? { path: args.path, content: args.content } : args) },
+  };
+}
+
+async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
+  const { prompt, protocol, snapshot, requestKey, cached } = makePrompt(body, chat, reminder);
+  if (cached) {
+    await save?.();
+    return cached;
+  }
+  const rememberPrompt = async () => {
+    if (chat && chat.snapshot !== snapshot) {
+      chat.snapshot = snapshot;
+      chat.last = undefined;
+      await save?.();
+    }
+  };
+  const decode = reply => {
+    const { text, plain } = typeof reply === 'string' ? { text: reply } : reply;
+    return { answer: text, toolCall: parseToolCall(text, protocol, plain) };
+  };
+  try {
+    const reply = await ask(prompt, signal, chat, rememberPrompt);
+    await rememberPrompt();
+    let result;
+    try {
+      result = decode(reply);
+    } catch (error) {
+      if (!(error instanceof BridgeError)) throw error;
+      const correction = `Вызов не распознан. Используй только инструмент из списка и nonce ${protocol.nonce}. Верни один блок: строка \`\`\`json, затем объект JSON с обычными двойными кавычками, затем строка \`\`\`. Сохрани аргументы в точности по задаче.`;
+      const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
+      result = decode(await ask(retryPrompt, signal, chat));
+      if (!result.toolCall) throw error;
+    }
+    if (result.toolCall) {
+      const repeated = repeatedToolResult(body.messages, result.toolCall);
+      result = repeated ? { answer: repeated } : { toolCall: result.toolCall };
+    }
+    if (chat) {
+      const message = result.toolCall
+        ? { role: 'assistant', content: null, tool_calls: [result.toolCall] }
+        : { role: 'assistant', content: result.answer };
+      snapshot.turns.push(turnFrom(message).key);
+      chat.last = { requestKey, result };
+    }
+    return result;
+  } finally {
+    // A chat URL may only appear after the first message was sent.
+    if (chat?.snapshot === snapshot) await save?.();
+  }
+}
+
+function repeatedWritePath(turn, args) {
+  const target = normalize(args.path);
+  const completed = new Map();
+  for (const message of turn) {
+    if (message.role !== 'tool' || typeof message.tool_call_id !== 'string') continue;
+    const match = /^(?:Created|Wrote) file successfully: ([^\r\n]+)/.exec(messageText(message.content));
+    if (match) completed.set(message.tool_call_id, normalize(match[1]));
+  }
+
+  const calls = turn.flatMap(message => message.role === 'assistant' && Array.isArray(message.tool_calls)
+    ? message.tool_calls : []);
+  for (const call of calls.reverse()) {
+    const writtenPath = completed.get(call?.id);
+    if (!writtenPath || call?.function?.name !== 'write') continue;
+    let previous;
+    try {
+      previous = JSON.parse(call.function.arguments);
+    } catch {
+      continue;
+    }
+    if (typeof previous?.path !== 'string' || typeof previous.content !== 'string') continue;
+    if (target === writtenPath || target === normalize(previous.path)) {
+      if (previous.content === args.content) return args.path;
+      return;
+    }
+  }
+}
+
+function repeatedToolResult(messages, toolCall) {
+  const { name, arguments: rawArgs } = toolCall.function;
+  const args = JSON.parse(rawArgs);
+  const turn = messages.slice(messages.findLastIndex(message => message.role === 'user') + 1);
+  if (name === 'write' && typeof args.path === 'string' && typeof args.content === 'string') {
+    const path = repeatedWritePath(turn, args);
+    if (path) return `Файл уже записан: ${path}`;
+    return;
+  }
+
+  const result = turn.at(-1);
+  if (result?.role !== 'tool' || typeof result.tool_call_id !== 'string') return;
+  const previous = turn.flatMap(message => message.role === 'assistant' && Array.isArray(message.tool_calls)
+    ? message.tool_calls : []).find(call => call?.id === result.tool_call_id);
+  if (previous?.function?.name !== name) return;
+  const text = messageText(result.content).trim();
+  if (/^(?:Error\b|<tool_error>|<error>|Permission denied)/i.test(text)) return;
+  try {
+    if (isDeepStrictEqual(JSON.parse(previous.function.arguments), args)) {
+      return text ? `Инструмент ${name} уже вернул результат:\n\n${text}` : `Инструмент ${name} уже отработал.`;
+    }
+  } catch {}
+}
+
+function sendJson(response, status, value) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(value));
+}
+
+function sendCompletion(response, answer, stream, toolCall) {
+  const metadata = { id: `chatcmpl-${randomUUID()}`, created: Math.floor(Date.now() / 1000), model: MODEL };
+  const message = toolCall
+    ? { role: 'assistant', content: null, tool_calls: [toolCall] }
+    : { role: 'assistant', content: answer };
+  const finish = toolCall ? 'tool_calls' : 'stop';
+  if (!stream) {
+    const choice = { index: 0, message, finish_reason: finish };
+    sendJson(response, 200, { ...metadata, object: 'chat.completion', choices: [choice] });
+    return;
+  }
+  response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+  const chunk = (delta, finishReason) => ({
+    ...metadata, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: finishReason }],
+  });
+  const events = toolCall
+    ? [chunk({ role: 'assistant', tool_calls: [{ index: 0, ...toolCall }] }, null), chunk({}, finish)]
+    : [chunk(message, null), chunk({}, finish)];
+  response.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
+}
+
+async function useChatStore(operation) {
+  try {
+    return await operation();
+  } catch (error) {
+    console.error(`Ошибка хранилища привязок чата: ${error.code ?? error.name}`);
+    throw new BridgeError(500, 'Не удалось прочитать или сохранить привязку чата ГигаЧата.');
+  }
+}
+
+export function createBridge(credential, ask, store, {
+  ready = () => true,
+  maxPending = 2,
+  timeoutMs = 300_000,
+  maxOpenChats = Infinity,
+} = {}) {
+  const expected = typeof credential === 'string' ? Buffer.from(credential) : undefined;
+  const authenticate = typeof credential === 'function' ? credential : candidates => {
+    for (const key of candidates) {
+      const value = Buffer.from(key);
+      if (value.length === expected.length && timingSafeEqual(value, expected)) return {};
+    }
+  };
+  const pending = new Set();
+  const chats = new Map();
+  let queue = Promise.resolve();
+
+  async function sessionChat(cacheID, sessionID, namespace) {
+    let chat = chats.get(cacheID);
+    if (!chat && store) chat = await useChatStore(() => store.load(sessionID, namespace));
+    chat ??= {};
+    chats.delete(cacheID);
+    chats.set(cacheID, chat);
+    if (store && chats.size > maxOpenChats) {
+      const [oldID, oldChat] = chats.entries().next().value;
+      chats.delete(oldID);
+      await oldChat.page?.close().catch(() => {});
+    }
+    return chat;
+  }
+
+  return createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (request, response) => {
+    const path = request.url?.split('?', 1)[0];
+    if (request.method === 'GET' && path === '/health') {
+      const available = ready();
+      sendJson(response, available ? 200 : 503, { status: available ? 'ok' : 'starting', model: MODEL });
+      return;
+    }
+    const bearer = request.headers.authorization?.match(/^Bearer[ \t]+(\S+)$/i)?.[1];
+    const candidates = [bearer, request.headers['x-gigachat-bridge-key']].filter(key => typeof key === 'string');
+    let identity;
+    try {
+      identity = authenticate(candidates);
+    } catch (error) {
+      request.resume();
+      console.error(`Ошибка хранилища ключей API: ${error.code ?? error.name}`);
+      sendJson(response, 500, { error: { message: 'Не удалось проверить ключ API моста.', type: 'server_error' } });
+      return;
+    }
+    if (!identity) {
+      request.resume();
+      response.setHeader('WWW-Authenticate', 'Bearer realm="gigachat-web-bridge"');
+      sendJson(response, 401, { error: { message: 'Нужен ключ API моста.', type: 'authentication_error' } });
+      return;
+    }
+    if (request.method === 'GET' && path === '/v1/models') {
+      sendJson(response, 200, { object: 'list', data: [MODEL_INFO] });
+      return;
+    }
+    if (request.method === 'GET' && path === `/v1/models/${MODEL}`) {
+      sendJson(response, 200, MODEL_INFO);
+      return;
+    }
+
+    const controller = new AbortController();
+    response.once('close', () => {
+      controller.abort();
+      pending.delete(controller);
+    });
+    try {
+      if (request.method !== 'POST' || path !== '/v1/chat/completions') {
+        throw new BridgeError(404, 'Неизвестный маршрут.');
+      }
+      if (!ready()) throw new BridgeError(503, 'Chromium ещё запускается.');
+      const sessionID = request.headers['x-gigachat-session-id'];
+      if (sessionID !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionID)) {
+        throw new BridgeError(400, 'Некорректный идентификатор сессии OpenCode.');
+      }
+      const reminder = request.headers['x-gigachat-client'] === 'opencode' ? OPENCODE_REMINDER : '';
+      const body = await readRequest(request);
+      if (response.destroyed) return;
+      if (pending.size >= maxPending) throw new BridgeError(429, 'Мост занят. Повтори запрос после завершения ответа.');
+
+      pending.add(controller);
+      const result = queue.then(async () => {
+        controller.signal.throwIfAborted();
+        const deadline = AbortSignal.timeout(timeoutMs);
+        const signal = AbortSignal.any([controller.signal, deadline]);
+        const { namespace } = identity;
+        const cacheID = `${namespace ?? ''}:${sessionID}`;
+        const complete = chat => browserCompletion(ask, body, signal, {
+          chat,
+          save: store && chat && (() => useChatStore(() => store.save(sessionID, chat, namespace))),
+          reminder,
+        });
+        try {
+          if (!sessionID) return await complete();
+          const chat = await sessionChat(cacheID, sessionID, namespace);
+          try {
+            return await complete(chat);
+          } catch (error) {
+            if (!(error instanceof ChatUnavailable)) throw error;
+            await chat.page?.close().catch(() => {});
+            if (store) await useChatStore(() => store.remove(sessionID, namespace));
+            const fresh = {};
+            chats.set(cacheID, fresh);
+            return await complete(fresh);
+          }
+        } catch (error) {
+          if (deadline.aborted && !controller.signal.aborted) throw new BridgeError(504, 'Истекло время ожидания ответа ГигаЧата.');
+          throw error;
+        }
+      }).finally(() => { pending.delete(controller); });
+      queue = result.catch(() => {});
+      const { answer, toolCall } = await result;
+      if (response.destroyed) return;
+      sendCompletion(response, answer, body.stream === true, toolCall);
+    } catch (error) {
+      request.resume();
+      if (response.destroyed) return;
+      const known = error instanceof BridgeError;
+      if (!known) console.error(`Ошибка браузерного моста: ${error.name}`);
+      if (error.status === 429) response.setHeader('Retry-After', '5');
+      sendJson(response, known ? error.status : 422, {
+        error: {
+          message: known ? error.message : 'Ошибка браузера. Проверь открытое окно Chromium.',
+          type: error.status === 429 ? 'rate_limit_error' : 'gigachat_web_error',
+        },
+      });
+    }
+  });
+}
+
+async function launchBrowser(profile, headless) {
+  try {
+    return await chromium.launchPersistentContext(profile, {
+      headless,
+      channel: headless ? 'chromium' : undefined,
+      chromiumSandbox: true,
+      locale: 'ru-RU',
+      viewport: headless ? { width: 1280, height: 900 } : null,
+    });
+  } catch (error) {
+    if (/Chromium sandboxing failed|No usable sandbox|Failed to move to new namespace/.test(error.message)) {
+      throw new Error('Не удалось запустить песочницу Chromium. Проверь разрешение user namespaces и профиль AppArmor браузера.');
+    }
+    throw error;
+  }
+}
+
+async function openHome(context) {
+  const page = context.pages()[0] ?? await context.newPage();
+  await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+}
+
+async function login(profile) {
+  const context = await launchBrowser(profile, false);
+  const closed = once(context, 'close');
+  const stop = () => { void context.close().catch(() => {}); };
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+  try {
+    await openHome(context);
+    console.log('Войди в ГигаЧат в окне Chromium, затем закрой браузер или нажми Ctrl+C.');
+    await closed;
+  } finally {
+    process.off('SIGTERM', stop);
+    process.off('SIGINT', stop);
+    await context.close().catch(() => {});
+  }
+}
+
+async function serve(config, profile) {
+  const { host, port, state, headless, maxPending, timeoutMs } = config;
+  const keys = await openApiKeys(state);
+  const connectHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
+  const address = `http://${connectHost.includes(':') ? `[${connectHost}]` : connectHost}:${port}`;
+  let context;
+  let stopping = false;
+  const bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent) => {
+    if (!context || stopping) throw new BridgeError(503, 'Chromium сейчас недоступен.');
+    return askGigachat(context, prompt, signal, chat, onSent);
+  }, createChatStore(join(state, 'sessions')), {
+    ready: () => Boolean(context) && !stopping,
+    maxPending,
+    timeoutMs,
+    maxOpenChats: headless ? 4 : Infinity,
+  });
+  try {
+    bridge.listen(port, host);
+    await once(bridge, 'listening');
+  } catch (error) {
+    keys.close();
+    if (error.code !== 'EADDRINUSE') throw error;
+    const existing = await fetch(`${address}/health`, { signal: AbortSignal.timeout(2_000) })
+      .then(response => response.json())
+      .catch(() => null);
+    if (existing?.model === MODEL && ['ok', 'starting'].includes(existing.status)) {
+      console.log(`Мост уже запущен: ${address}/v1`);
+      return;
+    }
+    throw new Error(`Порт ${port} занят другим процессом.`);
+  }
+  bridge.once('close', () => keys.close());
+
+  const stop = () => {
+    stopping = true;
+    bridge.close();
+    if (context) void context.close().catch(() => {});
+  };
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+  try {
+    context = await launchBrowser(profile, headless);
+  } catch (error) {
+    bridge.close();
+    if (stopping) return;
+    throw error;
+  }
+  if (stopping) {
+    await context.close();
+    return;
+  }
+  context.once('close', () => {
+    context = undefined;
+    bridge.close();
+    if (headless && !stopping) {
+      console.error('Chromium неожиданно завершился.');
+      process.exitCode = 1;
+    }
+  });
+  console.log(`Мост запущен: ${address}/v1`);
+  if (!headless) {
+    try {
+      await openHome(context);
+    } catch {
+      if (bridge.listening) console.error('ГигаЧат не открылся автоматически. Открой https://giga.chat/ в окне Chromium.');
+    }
+  }
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const loginMode = args.length === 1 && args[0] === '--login';
+  if (args.length && !loginMode) throw new Error('Использование: node bridge.mjs [--login]');
+  const config = loadServerConfig();
+  if (!config.display && (loginMode || !config.headless)) {
+    throw new Error('Для видимого Chromium нужен графический экран. На VPS для входа запусти npm run login через xvfb-run.');
+  }
+  const profile = join(config.state, 'chromium');
+  await mkdir(profile, { recursive: true, mode: 0o700 });
+  if (loginMode) await login(profile);
+  else await serve(config, profile);
+}
+
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

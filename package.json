@@ -1,0 +1,18 @@
+{
+  "name": "gigachat-web-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node bridge.mjs",
+    "login": "node bridge.mjs --login",
+    "keys": "node keys.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "playwright": "1.65.2",
+    "turndown": "^7.2.0"
+  }
+}

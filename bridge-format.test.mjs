@@ -1,0 +1,321 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createBridge } from './bridge.mjs';
+import { createChatStore } from './chat-store.mjs';
+
+const shellArguments = { workdir: '/tmp/fixture', command: String.raw`printf '%s\n' "«a_b»  C:\tmp"` };
+const shellTool = {
+  type: 'function',
+  function: { name: 'shell', parameters: { type: 'object' } },
+};
+const reminder = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
+
+async function listen(t, server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function startBridge(t, ask, store, options) {
+  const url = await listen(t, createBridge('fixture-key', ask, store, options));
+  return async (messages, { session, tools, toolChoice, openCode } = {}) => {
+    const headers = { Authorization: 'Bearer fixture-key', 'Content-Type': 'application/json' };
+    if (session) headers['X-GigaChat-Session-Id'] = session;
+    if (openCode) headers['X-GigaChat-Client'] = 'opencode';
+    const response = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ model: 'gigachat', messages, tools, tool_choice: toolChoice }),
+      signal: AbortSignal.timeout(3_000),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+}
+
+async function complete(t, render, toolChoice) {
+  let attempts = 0;
+  const request = await startBridge(t, async prompt => {
+    attempts++;
+    const nonce = prompt.match(/"nonce":"([a-f0-9-]+)"/)?.[1];
+    return render({ type: 'tool_call', nonce, name: 'shell', arguments: shellArguments }, attempts, prompt);
+  });
+  const result = await request([{ role: 'user', content: 'Проверка формата.' }], { tools: [shellTool], toolChoice });
+  return { ...result, attempts };
+}
+
+function assertShellCall(result) {
+  assert.equal(result.status, 200);
+  const choice = result.body.choices[0];
+  assert.equal(choice.finish_reason, 'tool_calls');
+  const { function: call } = choice.message.tool_calls[0];
+  assert.equal(call.name, 'shell');
+  assert.deepEqual(JSON.parse(call.arguments), shellArguments);
+}
+
+test('accepts JSON below the language label, with or without a code fence', async t => {
+  const replies = [
+    call => `json\n${JSON.stringify(call)}`,
+    call => `JSON:\r\n\r\n${JSON.stringify(call, null, 2)}`,
+    call => `json\n\n\`\`\`python\n${JSON.stringify(call)}\n\`\`\``,
+    call => JSON.stringify({ ...call, arguments: JSON.stringify(call.arguments) }),
+  ];
+  for (const render of replies) {
+    const result = await complete(t, render);
+    assertShellCall(result);
+    assert.equal(result.attempts, 1);
+  }
+});
+
+test('uses bare DOM text when Markdown escapes the JSON', async t => {
+  const result = await complete(t, call => {
+    const raw = JSON.stringify(call);
+    return { text: `json\n\n${raw.replace('tool_call', 'tool\\_call')}`, plain: `json${raw}` };
+  });
+  assertShellCall(result);
+  assert.equal(result.attempts, 1);
+});
+
+test('retries once for a damaged JSON call or a stale identifier', async t => {
+  const damaged = call => JSON.stringify(call).replaceAll('"', '«').replace('tool_call', 'tool\\_call');
+  const stale = call => JSON.stringify({ ...call, nonce: 'previous-request' });
+  for (const render of [damaged, stale]) {
+    const result = await complete(t, (call, attempt, prompt) => {
+      if (attempt === 1) return render(call);
+      assert.match(prompt, /Вызов не распознан/);
+      return `\`\`\`json\n${JSON.stringify(call)}\n\`\`\``;
+    });
+    assertShellCall(result);
+    assert.equal(result.attempts, 2);
+  }
+
+  const invalid = await complete(t, stale);
+  assert.equal(invalid.status, 422);
+  assert.equal(invalid.attempts, 2);
+});
+
+test('keeps JSON examples and disabled calls as plain text', async t => {
+  const example = await complete(t, call => `Пример формата:\n\n\`\`\`json\n${JSON.stringify(call)}\n\`\`\``);
+  assert.equal(example.body.choices[0].finish_reason, 'stop');
+  assert.equal(example.attempts, 1);
+
+  const disabled = await complete(t, call => `json\n${JSON.stringify(call)}`, 'none');
+  assert.equal(disabled.body.choices[0].finish_reason, 'stop');
+  assert.equal(disabled.attempts, 1);
+});
+
+test('reuses a chat, sends only new turns and instructions, and replays HTTP retries', async t => {
+  const calls = [];
+  const request = await startBridge(t, async (prompt, signal, chat) => {
+    calls.push({ prompt, chat });
+    return `Ответ ${calls.length}`;
+  });
+  const system = { role: 'system', content: 'Постоянное правило.\n\nРежим A.\n\nПоследнее правило.' };
+  const user = { role: 'user', content: 'Первый вопрос.' };
+  const options = { session: 'ses_one', openCode: true };
+  const first = await request([system, user], options);
+  const other = await request([{ role: 'user', content: 'Другая вкладка.' }], { session: 'ses_two' });
+  const before = first.body.choices[0].message;
+  const next = [
+    { ...system, content: system.content.replace('Режим A.', 'Режим B.') },
+    user, before, { role: 'user', content: 'Следующий вопрос.' },
+  ];
+  const second = await request(next, options);
+  assert.equal(other.status, 200);
+  assert.equal(second.status, 200);
+  assert.ok(calls[0].chat);
+  assert.notEqual(calls[1].chat, calls[0].chat);
+  assert.equal(calls[2].chat, calls[0].chat);
+  assert.ok(calls[0].prompt.startsWith(`${reminder}\n\n`));
+  assert.ok(calls[2].prompt.startsWith(`${reminder}\n\n`));
+  assert.match(calls[0].prompt, /Постоянное правило/);
+  assert.equal(calls[1].prompt, 'Другая вкладка.');
+  assert.match(calls[2].prompt, /Режим B\.[\s\S]+Следующий вопрос/);
+  assert.doesNotMatch(calls[2].prompt, /Постоянное правило|Последнее правило|Первый вопрос|Ответ 1/);
+  const retry = await request(next, options);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(retry.body.choices, second.body.choices);
+
+  const unchanged = await request([...next, second.body.choices[0].message, { role: 'user', content: 'Третий вопрос.' }], options);
+  assert.equal(unchanged.status, 200);
+  assert.equal(calls[3].prompt, `${reminder}\n\nТретий вопрос.`);
+});
+
+test('sends a tool repair and the tool result without repeating the original prompt or catalogue', async t => {
+  const calls = [];
+  const request = await startBridge(t, async (prompt, signal, chat) => {
+    calls.push({ prompt, chat });
+    if (calls.length > 2) return 'Готово';
+    const nonce = calls[0].prompt.match(/"nonce":"([a-f0-9-]+)"/)[1];
+    return JSON.stringify({ type: 'tool_call', name: 'shell', arguments: shellArguments, nonce: calls.length === 1 ? 'stale' : nonce });
+  });
+  const messages = [{ role: 'system', content: 'Исходные инструкции.' }, { role: 'user', content: 'Выполни команду.' }];
+  const options = { session: 'ses_tools', tools: [shellTool], openCode: true };
+  const first = await request(messages, options);
+  assertShellCall(first);
+  const assistant = first.body.choices[0].message;
+  const result = { role: 'tool', tool_call_id: assistant.tool_calls[0].id, content: 'Уникальный результат команды.' };
+  const second = await request([...messages, assistant, result], options);
+  assert.equal(second.status, 200);
+  assert.equal(second.body.choices[0].message.content, 'Готово');
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.chat === calls[0].chat));
+  for (const call of calls) {
+    assert.equal(call.prompt.split('\n')[0], reminder);
+    assert.equal(call.prompt.split(reminder).length, 2);
+  }
+  assert.match(calls[1].prompt, /\n\nВызов не распознан/);
+  assert.match(calls[2].prompt, /Уникальный результат команды/);
+  for (const call of calls.slice(1)) {
+    assert.doesNotMatch(call.prompt, /Исходные инструкции|Выполни команду|"parameters"|Запрос инструментов OpenCode/);
+  }
+  const nextNonce = calls[2].prompt.match(/"nonce":"([a-f0-9-]+)"/)[1];
+  assert.ok(!calls[0].prompt.includes(nextNonce));
+});
+
+test('an existing long session starts with recent context and subsequent messages stay small', async t => {
+  const prompts = [];
+  const request = await startBridge(t, async prompt => {
+    prompts.push(prompt);
+    return 'Готово';
+  });
+  const old = [
+    { role: 'user', content: 'a'.repeat(80_000) },
+    { role: 'assistant', content: 'b'.repeat(80_000) },
+    { role: 'user', content: 'c'.repeat(80_000) },
+    { role: 'assistant', content: 'd'.repeat(80_000) },
+  ];
+  const messages = [{ role: 'system', content: 'Постоянное правило.' }, ...old, { role: 'user', content: 'Последняя реплика.' }];
+  const options = { session: 'ses_long', openCode: true };
+  const first = await request(messages, options);
+  assert.equal(first.status, 200);
+  assert.ok(prompts[0].length <= 100_000);
+  assert.match(prompts[0], /Ранние реплики этой сессии опущены[\s\S]+Последняя реплика/);
+  const second = await request([...messages, first.body.choices[0].message, { role: 'user', content: 'Короткое продолжение.' }], options);
+  assert.equal(second.status, 200);
+  assert.equal(prompts[1], `${reminder}\n\nКороткое продолжение.`);
+});
+
+test('a compacted transcript adds the summary without resending its retained turns', async t => {
+  const prompts = [];
+  const request = await startBridge(t, async prompt => {
+    prompts.push(prompt);
+    return `Ответ ${prompts.length}`;
+  });
+  const options = { session: 'ses_compacted' };
+  const retained = { role: 'user', content: 'Уже показанная реплика.' };
+  const first = await request([
+    { role: 'user', content: 'Старая реплика.' },
+    { role: 'assistant', content: 'Старый ответ.' },
+    retained,
+  ], options);
+  const second = await request([
+    { role: 'user', content: 'Сводка ранних событий.' },
+    retained, first.body.choices[0].message,
+    { role: 'user', content: 'Новая задача.' },
+  ], options);
+  assert.equal(second.status, 200);
+  assert.match(prompts[1], /Сводка ранних событий[\s\S]+Новая задача/);
+  assert.doesNotMatch(prompts[1], /Старая реплика|Уже показанная реплика|Ответ 1/);
+});
+
+test('restores the chat link, incremental context and last reply in a fresh bridge', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'gigachat-store-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, 'sessions');
+  const session = 'ses_restart';
+  const file = join(directory, `${session}.json`);
+  const chatURL = 'https://giga.chat/sessions/01234567-89ab-cdef-0123-456789abcdef';
+  const system = { role: 'system', content: 'Исходное правило для проверки.' };
+  const user = { role: 'user', content: 'Исходная реплика для проверки.' };
+  const options = { session, tools: [shellTool] };
+  const request = await startBridge(t, async (prompt, signal, chat, onSent) => {
+    chat.url = 'https://giga.chat/sessions/new';
+    await onSent();
+    await assert.rejects(stat(file), { code: 'ENOENT' });
+    chat.url = `${chatURL}?source=fixture`;
+    return 'Первый ответ.';
+  }, createChatStore(directory));
+  const first = await request([system, user], options);
+  assert.equal(first.status, 200);
+  const raw = await readFile(file, 'utf8');
+  assert.equal(JSON.parse(raw).url, chatURL);
+  assert.doesNotMatch(raw, /Исходное правило|Исходная реплика|"parameters"/);
+  if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o077, 0);
+
+  const calls = [];
+  const restarted = await startBridge(t, async (prompt, signal, chat) => {
+    calls.push({ prompt, url: chat.url, page: chat.page });
+    return 'Новый ответ.';
+  }, createChatStore(directory));
+  const retry = await restarted([system, user], options);
+  assert.deepEqual(retry.body.choices, first.body.choices);
+  assert.equal(calls.length, 0);
+
+  const resumed = await restarted([
+    { ...system, content: `${system.content}\nДополнительное правило.` },
+    user, first.body.choices[0].message, { role: 'user', content: 'Продолжение.' },
+  ], options);
+  assert.equal(resumed.status, 200);
+  assert.equal(calls[0].url, chatURL);
+  assert.equal(calls[0].page, undefined);
+  assert.match(calls[0].prompt, /Дополнительное правило[\s\S]+Продолжение/);
+  assert.doesNotMatch(calls[0].prompt, /Исходное правило|Исходная реплика|Первый ответ|"parameters"/);
+
+  const other = await restarted([system, user], { ...options, session: 'ses_different' });
+  assert.equal(other.status, 200);
+  assert.equal(calls[1].url, undefined);
+  assert.match(calls[1].prompt, /Исходное правило/);
+});
+
+test('serves model discovery and Chat Completions SSE to a Bearer-authenticated client', async t => {
+  let ready = false;
+  const url = await listen(t, createBridge('fixture-key', async () => 'Привет!', undefined, { ready: () => ready }));
+  const headers = { Authorization: 'bearer fixture-key', 'Content-Type': 'Application/JSON; charset=utf-8' };
+  const post = body => fetch(`${url}/v1/chat/completions`, {
+    method: 'POST', headers, body: JSON.stringify(body),
+  });
+  const body = { model: 'gigachat', messages: [{ role: 'user', content: 'Привет' }], stream: true };
+  assert.equal((await fetch(`${url}/health`)).status, 503);
+  assert.equal((await post(body)).status, 503);
+  ready = true;
+  assert.equal((await fetch(`${url}/health`)).status, 200);
+  const unauthorized = await fetch(`${url}/v1/models`);
+  assert.equal(unauthorized.status, 401);
+  assert.match(unauthorized.headers.get('WWW-Authenticate'), /^Bearer/);
+  const inventory = await (await fetch(`${url}/v1/models`, { headers })).json();
+  const model = await (await fetch(`${url}/v1/models/gigachat`, { headers })).json();
+  assert.deepEqual(inventory.data, [model]);
+  assert.equal(model.id, 'gigachat');
+  assert.equal(typeof model.created, 'number');
+  assert.equal((await post({ ...body, n: 2 })).status, 400);
+  const stream = await post(body);
+  assert.equal(stream.status, 200);
+  assert.match(stream.headers.get('Content-Type'), /^text\/event-stream/);
+  const events = (await stream.text()).trim().split('\n\n').map(line => line.slice('data: '.length));
+  assert.equal(events.pop(), '[DONE]');
+  const [delta, finish] = events.map(event => JSON.parse(event).choices[0]);
+  assert.equal(delta.delta.content, 'Привет!');
+  assert.equal(delta.finish_reason, null);
+  assert.equal(finish.finish_reason, 'stop');
+});
+
+test('limits the server queue and releases it after a browser call times out', async t => {
+  const entered = Promise.withResolvers();
+  const request = await startBridge(t, async (prompt, signal) => {
+    if (prompt !== 'Медленный запрос.') return 'Готово';
+    entered.resolve();
+    return await new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  }, undefined, { maxPending: 1, timeoutMs: 1_000 });
+  const slow = request([{ role: 'user', content: 'Медленный запрос.' }]);
+  await entered.promise;
+  const next = [{ role: 'user', content: 'Проверка очереди.' }];
+  assert.equal((await request(next)).status, 429);
+  assert.equal((await slow).status, 504);
+  assert.equal((await request(next)).status, 200);
+});

@@ -1,0 +1,18 @@
+node_modules/
+pip-*
+*.log
+.env
+.env.*
+
+# Ключи, база ключей и привязки чатов создаются во время работы
+*.key
+*.sqlite
+*.sqlite-journal
+sessions/
+profiles/
+state/
+storage-state.json
+
+# Служебные файлы и временные артефакты
+test.txt
+.DS_Store
