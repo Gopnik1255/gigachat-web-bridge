@@ -787,7 +787,7 @@ export function createBridge(credential, ask, store, {
       request.resume();
       if (response.destroyed) return;
       const known = error instanceof BridgeError;
-      if (!known) console.error(`Ошибка браузерного моста: ${error.name}`);
+      if (!known) console.error(`Ошибка браузерного моста: ${error.name}: ${error.message}\n${String(error.stack).split('\n').slice(0, 5).join('\n')}`);
       if (error.status === 429) response.setHeader('Retry-After', '5');
       sendJson(response, known ? error.status : 422, {
         error: {
