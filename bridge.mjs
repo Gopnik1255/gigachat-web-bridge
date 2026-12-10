@@ -16,6 +16,7 @@ const MODEL_INFO = { id: MODEL, object: 'model', created: 0, owned_by: 'gigachat
 const BODY_LIMIT = 4 * 1024 * 1024;
 const WEB_MESSAGE_LIMIT = 100_000;
 const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
+const CLARIFY_REMINDER = 'Если у задачи есть несколько разумных путей, сначала предложи 2–3 варианта и спроси, какой выбрать, вместо того чтобы выбирать за пользователя.';
 const ANSWER_IDLE_MS = 150_000;
 const COMPOSER = '#chat-input-textarea';
 const SEND = 'form button[aria-label="Отправить"]';
@@ -322,6 +323,13 @@ function withReminder(prompt, reminder) {
   return reminder ? `${reminder}\n\n${prompt}` : prompt;
 }
 
+function reminderFor(clarify, client) {
+  const lines = [];
+  if (client === 'opencode') lines.push(OPENCODE_REMINDER);
+  if (clarify === 'always' || (clarify === 'auto' && client === 'opencode')) lines.push(CLARIFY_REMINDER);
+  return lines.join('\n');
+}
+
 function makePrompt(body, chat, reminder) {
   if (body?.model !== MODEL) throw new BridgeError(404, 'Выбери модель gigachat.');
   if (body.n != null && body.n !== 1) throw new BridgeError(400, 'Мост возвращает один вариант ответа: n=1.');
@@ -567,6 +575,7 @@ export function createBridge(credential, ask, store, {
   maxPending = 2,
   timeoutMs = 300_000,
   maxOpenChats = Infinity,
+  clarify = 'auto',
 } = {}) {
   const expected = typeof credential === 'string' ? Buffer.from(credential) : undefined;
   const authenticate = typeof credential === 'function' ? credential : candidates => {
@@ -640,7 +649,7 @@ export function createBridge(credential, ask, store, {
       if (sessionID !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionID)) {
         throw new BridgeError(400, 'Некорректный идентификатор сессии OpenCode.');
       }
-      const reminder = request.headers['x-gigachat-client'] === 'opencode' ? OPENCODE_REMINDER : '';
+      const reminder = reminderFor(clarify, request.headers['x-gigachat-client']);
       const body = await readRequest(request);
       if (response.destroyed) return;
       if (pending.size >= maxPending) throw new BridgeError(429, 'Мост занят. Повтори запрос после завершения ответа.');
@@ -740,7 +749,7 @@ async function login(profile, browserOptions) {
 }
 
 async function serve(config, profile) {
-  const { host, port, state, headless, maxPending, timeoutMs, guest, sandbox, chromiumPath } = config;
+  const { host, port, state, headless, maxPending, timeoutMs, guest, sandbox, chromiumPath, clarify } = config;
   const browserOptions = { sandbox, executablePath: chromiumPath };
   const keys = await openApiKeys(state);
   const connectHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
@@ -755,6 +764,7 @@ async function serve(config, profile) {
     maxPending,
     timeoutMs,
     maxOpenChats: headless ? 4 : Infinity,
+    clarify,
   });
   try {
     bridge.listen(port, host);

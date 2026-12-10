@@ -15,6 +15,8 @@
 
 В OpenCode добавь `"X-GigaChat-Client": "opencode"` в `providers.gigachat-web.headers`: мост будет коротко напоминать ГигаЧату про действующие инструкции при каждой отправке. Текст инструкций передаётся в начале чата и по мере обновлений.
 
+В каждом сообщении мост также просит модель не выбирать за пользователя: если у задачи есть несколько разумных путей, ГигаЧат сначала предложит 2–3 варианта и спросит, какой выбрать. Режим задаёт `GIGACHAT_CLARIFY`: `auto` — только для клиентов с заголовком `X-GigaChat-Client: opencode`, `always` — для всех, `off` — выключить.
+
 SSE выдаёт готовый ответ после завершения генерации в браузере. Веб-чат принимает текст, поэтому API не предоставляет изображения, точный контроль `temperature`/`max_tokens` или `/v1/responses`.
 
 ## Установка на любом Linux
@@ -129,6 +131,7 @@ npm run keys -- revoke "$KEY_ID"
 | `GIGACHAT_PORT` | `8765` |
 | `GIGACHAT_HEADLESS` | `1` без графического экрана; в systemd задано `1` |
 | `GIGACHAT_GUEST` | `auto` — гостевой чат без входа; `0` — только аккаунт из профиля |
+| `GIGACHAT_CLARIFY` | `auto` — просить модель предлагать варианты только клиентам OpenCode; `always` — всем; `off` — не просить |
 | `GIGACHAT_CHROMIUM_SANDBOX` | `0` — Chromium запускается вне песочницы (нужно на VPS без user namespaces); `1` — включить песочницу |
 | `GIGACHAT_CHROMIUM_PATH` | Не задан — Playwright использует свой Chromium; укажи путь к системному браузеру |
 | `GIGACHAT_DATA_DIR` | `~/.local/share/gigachat-web-bridge` (с учётом `XDG_DATA_HOME`); в systemd `/var/lib/gigachat-web-bridge` |

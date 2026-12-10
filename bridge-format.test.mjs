@@ -13,6 +13,8 @@ const shellTool = {
   function: { name: 'shell', parameters: { type: 'object' } },
 };
 const reminder = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
+const clarify = 'Если у задачи есть несколько разумных путей, сначала предложи 2–3 варианта и спроси, какой выбрать, вместо того чтобы выбирать за пользователя.';
+const prefix = `${reminder}\n${clarify}`;
 
 async function listen(t, server) {
   server.listen(0, '127.0.0.1');
@@ -129,8 +131,8 @@ test('reuses a chat, sends only new turns and instructions, and replays HTTP ret
   assert.ok(calls[0].chat);
   assert.notEqual(calls[1].chat, calls[0].chat);
   assert.equal(calls[2].chat, calls[0].chat);
-  assert.ok(calls[0].prompt.startsWith(`${reminder}\n\n`));
-  assert.ok(calls[2].prompt.startsWith(`${reminder}\n\n`));
+  assert.ok(calls[0].prompt.startsWith(`${prefix}\n\n`));
+  assert.ok(calls[2].prompt.startsWith(`${prefix}\n\n`));
   assert.match(calls[0].prompt, /Постоянное правило/);
   assert.equal(calls[1].prompt, 'Другая вкладка.');
   assert.match(calls[2].prompt, /Режим B\.[\s\S]+Следующий вопрос/);
@@ -141,7 +143,7 @@ test('reuses a chat, sends only new turns and instructions, and replays HTTP ret
 
   const unchanged = await request([...next, second.body.choices[0].message, { role: 'user', content: 'Третий вопрос.' }], options);
   assert.equal(unchanged.status, 200);
-  assert.equal(calls[3].prompt, `${reminder}\n\nТретий вопрос.`);
+  assert.equal(calls[3].prompt, `${prefix}\n\nТретий вопрос.`);
 });
 
 test('sends a tool repair and the tool result without repeating the original prompt or catalogue', async t => {
@@ -165,7 +167,7 @@ test('sends a tool repair and the tool result without repeating the original pro
   assert.ok(calls.every(call => call.chat === calls[0].chat));
   for (const call of calls) {
     assert.equal(call.prompt.split('\n')[0], reminder);
-    assert.equal(call.prompt.split(reminder).length, 2);
+    assert.equal(call.prompt.split(prefix).length, 2);
   }
   assert.match(calls[1].prompt, /\n\nВызов не распознан/);
   assert.match(calls[2].prompt, /Уникальный результат команды/);
@@ -196,7 +198,7 @@ test('an existing long session starts with recent context and subsequent message
   assert.match(prompts[0], /Ранние реплики этой сессии опущены[\s\S]+Последняя реплика/);
   const second = await request([...messages, first.body.choices[0].message, { role: 'user', content: 'Короткое продолжение.' }], options);
   assert.equal(second.status, 200);
-  assert.equal(prompts[1], `${reminder}\n\nКороткое продолжение.`);
+  assert.equal(prompts[1], `${prefix}\n\nКороткое продолжение.`);
 });
 
 test('a compacted transcript adds the summary without resending its retained turns', async t => {
@@ -318,4 +320,21 @@ test('limits the server queue and releases it after a browser call times out', a
   assert.equal((await request(next)).status, 429);
   assert.equal((await slow).status, 504);
   assert.equal((await request(next)).status, 200);
+});
+
+test('clarify=off убирает просьбу уточнять, clarify=auto добавляет её только клиенту OpenCode', async t => {
+  const prompts = [];
+  const ask = async prompt => {
+    prompts.push(prompt);
+    return 'Готово';
+  };
+  const off = await startBridge(t, ask, undefined, { clarify: 'off' });
+  await off([{ role: 'user', content: 'Первый.' }], { openCode: true });
+  assert.equal(prompts[0], `${reminder}\n\nПервый.`);
+
+  const auto = await startBridge(t, ask, undefined, { clarify: 'auto' });
+  await auto([{ role: 'user', content: 'Второй.' }]);
+  assert.equal(prompts[1], 'Второй.');
+  await auto([{ role: 'user', content: 'Третий.' }], { openCode: true });
+  assert.equal(prompts[2], `${prefix}\n\nТретий.`);
 });

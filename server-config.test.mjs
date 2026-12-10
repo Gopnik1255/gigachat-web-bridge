@@ -35,6 +35,13 @@ test('путь к системному Chromium должен быть абсол
   assert.throws(() => loadServerConfig({ ...base, GIGACHAT_CHROMIUM_PATH: 'chromium' }), /абсолютный путь/);
 });
 
+test('GIGACHAT_CLARIFY управляет просьбой предлагать варианты', () => {
+  assert.equal(loadServerConfig({ ...base }).clarify, 'auto');
+  assert.equal(loadServerConfig({ ...base, GIGACHAT_CLARIFY: 'always' }).clarify, 'always');
+  assert.equal(loadServerConfig({ ...base, GIGACHAT_CLARIFY: 'OFF' }).clarify, 'off');
+  assert.throws(() => loadServerConfig({ ...base, GIGACHAT_CLARIFY: 'иногда' }), /GIGACHAT_CLARIFY/);
+});
+
 test('headless выключается при наличии дисплея', () => {
   assert.equal(loadServerConfig({ ...base, DISPLAY: ':0' }).headless, false);
   assert.equal(loadServerConfig({ ...base, DISPLAY: ':0', GIGACHAT_HEADLESS: '1' }).headless, true);

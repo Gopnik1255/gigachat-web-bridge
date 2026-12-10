@@ -42,6 +42,10 @@ export function loadServerConfig(env = process.env) {
   if (chromiumPath !== undefined && !chromiumPath.startsWith('/')) {
     throw new Error('GIGACHAT_CHROMIUM_PATH: нужен абсолютный путь к исполняемому файлу Chromium.');
   }
+  const clarify = env.GIGACHAT_CLARIFY?.toLowerCase() ?? 'auto';
+  if (!['always', 'auto', 'off'].includes(clarify)) {
+    throw new Error('GIGACHAT_CLARIFY: ожидается always, auto или off.');
+  }
   return {
     host,
     port: integer(env, 'GIGACHAT_PORT', 8765, 1, 65_535),
@@ -51,6 +55,7 @@ export function loadServerConfig(env = process.env) {
     guest: guestMode === undefined || guestMode === 'auto' ? true : flag(env, 'GIGACHAT_GUEST', true),
     sandbox: flag(env, 'GIGACHAT_CHROMIUM_SANDBOX', false),
     chromiumPath: chromiumPath || undefined,
+    clarify,
     maxPending: integer(env, 'GIGACHAT_MAX_PENDING', 2, 1, 32),
     timeoutMs: integer(env, 'GIGACHAT_TIMEOUT_MS', 300_000, 1_000, 3_600_000),
   };
