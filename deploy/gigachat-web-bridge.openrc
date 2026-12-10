@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+# OpenRC-служба для Alpine и других не-systemd систем.
+
+name="gigachat-web-bridge"
+description="GigaChat Web Bridge API"
+directory="/opt/gigachat-web-bridge"
+command="/usr/bin/env"
+command_args="node bridge.mjs"
+command_user="gigachat:gigachat"
+command_background="true"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+export GIGACHAT_DATA_DIR="/var/lib/gigachat-web-bridge"
+export GIGACHAT_HEADLESS="1"
+export GIGACHAT_GUEST="auto"
+export GIGACHAT_CHROMIUM_SANDBOX="0"
+# Для Alpine Playwright использует системный Chromium из репозитория.
+export GIGACHAT_CHROMIUM_PATH="/usr/bin/chromium-browser"
+export PATH="/usr/local/bin:/usr/bin:/bin"
+
+depend() {
+	need net
+	after firewall
+}

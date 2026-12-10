@@ -40,18 +40,27 @@ class BridgeError extends Error {
 
 class ChatUnavailable extends Error {}
 
-function loginRequired() {
+function loginRequired(guest) {
+  if (guest) {
+    return new BridgeError(403, 'Гостевой чат ГигаЧата недоступен: возможно, закончился лимит или сайт требует вход. Повтори позже или войди через npm run login и запусти мост с GIGACHAT_GUEST=0.');
+  }
   return new BridgeError(403, 'Войди в ГигаЧат в Chromium. На сервере используй npm run login с тем же профилем.');
 }
 
-async function needsLogin(page) {
+async function needsLogin(page, guest = false) {
   const url = new URL(page.url());
-  return url.origin !== HOME_URL.origin || url.pathname === '/oidc-result'
+  if (url.hostname === 'id.sber.ru') return true;
+  if (url.origin !== HOME_URL.origin) return true;
+  if (guest) {
+    // Гостевой режим: на странице входа уже есть поле ввода, кнопка «Войти» не мешает.
+    return false;
+  }
+  return url.pathname === '/oidc-result'
     || await page.locator('[data-testid="authBlockLoginBtn"]:visible').first().isVisible()
     || await page.getByRole('button', { name: 'Войти', exact: true }).first().isVisible();
 }
 
-async function readAnswer(page, previousCount, signal) {
+async function readAnswer(page, previousCount, signal, guest) {
   const messages = page.locator(ASSISTANT);
   const message = messages.last();
   const stop = page.locator(STOP).first();
@@ -61,7 +70,7 @@ async function readAnswer(page, previousCount, signal) {
 
   for (;;) {
     signal.throwIfAborted();
-    if (await needsLogin(page)) throw loginRequired();
+    if (await needsLogin(page, guest)) throw loginRequired(guest);
 
     const generating = await stop.isVisible();
     wasGenerating ||= generating;
@@ -86,9 +95,9 @@ async function readAnswer(page, previousCount, signal) {
   }
 }
 
-export async function askGigachat(context, prompt, signal, chat, onSent) {
+export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false } = {}) {
   signal.throwIfAborted();
-  if (context.pages().some(page => new URL(page.url()).hostname === 'id.sber.ru')) throw loginRequired();
+  if (context.pages().some(page => new URL(page.url()).hostname === 'id.sber.ru')) throw loginRequired(guest);
   const needsPage = !chat?.page || chat.page.isClosed();
   if (needsPage && chat?.snapshot && !chat.url) throw new ChatUnavailable();
   const page = needsPage ? await context.newPage() : chat.page;
@@ -108,15 +117,19 @@ export async function askGigachat(context, prompt, signal, chat, onSent) {
       const navigation = await page.goto(chat?.url ?? HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
       if (reopening && [404, 410].includes(navigation?.status())) throw new ChatUnavailable();
     }
+    if (guest && new URL(page.url()).pathname === '/oidc-result') {
+      await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    }
     const input = page.locator(COMPOSER);
     try {
-      await input.waitFor({ state: 'visible', timeout: 12_000 });
+      await input.waitFor({ state: 'visible', timeout: guest ? 30_000 : 12_000 });
     } catch (error) {
       if (error.name !== 'TimeoutError') throw error;
-      if (await needsLogin(page)) throw loginRequired();
+      if (await needsLogin(page, guest)) throw loginRequired(guest);
+      if (guest) throw new BridgeError(422, 'Гостевой ГигаЧат не показал поле ввода. Возможно, сайт временно недоступен или требует вход.');
       throw new BridgeError(422, 'Не нашёл поле ввода ГигаЧата. Проверь, что сайт открылся в Chromium.');
     }
-    if (await needsLogin(page)) throw loginRequired();
+    if (await needsLogin(page, guest)) throw loginRequired(guest);
     if (reopening && savedChatURL(page.url()) !== chat.url) throw new ChatUnavailable();
     if (reopening && chat.last) {
       await page.locator(ASSISTANT).last().waitFor({ state: 'attached', timeout: 12_000 });
@@ -137,14 +150,14 @@ export async function askGigachat(context, prompt, signal, chat, onSent) {
       await page.locator(SEND).first().click({ timeout: 8_000 });
     } catch (error) {
       if (error.name !== 'TimeoutError') throw error;
-      if (await needsLogin(page)) throw loginRequired();
+      if (await needsLogin(page, guest)) throw loginRequired(guest);
       throw new BridgeError(422, 'Кнопка отправки в ГигаЧате недоступна. Проверь вкладку в Chromium.');
     }
     sent = true;
     if (chat) chat.url = savedChatURL(page.url()) ?? chat.url;
     await onSent?.();
     if (signal.aborted) cancel();
-    return await readAnswer(page, previousCount, signal);
+    return await readAnswer(page, previousCount, signal, guest);
   } finally {
     signal.removeEventListener('abort', cancel);
     if (cancellation) await cancellation;
@@ -682,18 +695,23 @@ export function createBridge(credential, ask, store, {
   });
 }
 
-async function launchBrowser(profile, headless) {
+async function launchBrowser(profile, { headless, sandbox = false, executablePath } = {}) {
+  const args = sandbox ? [] : ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'];
   try {
     return await chromium.launchPersistentContext(profile, {
       headless,
-      channel: headless ? 'chromium' : undefined,
-      chromiumSandbox: true,
+      ...(executablePath ? { executablePath } : { channel: headless ? 'chromium' : undefined }),
+      chromiumSandbox: sandbox,
+      args,
       locale: 'ru-RU',
       viewport: headless ? { width: 1280, height: 900 } : null,
     });
   } catch (error) {
     if (/Chromium sandboxing failed|No usable sandbox|Failed to move to new namespace/.test(error.message)) {
-      throw new Error('Не удалось запустить песочницу Chromium. Проверь разрешение user namespaces и профиль AppArmor браузера.');
+      throw new Error('Не удалось запустить песочницу Chromium. Запусти с GIGACHAT_CHROMIUM_SANDBOX=0 или включи user namespaces в системе.');
+    }
+    if (executablePath && /ENOENT|not found/i.test(error.message)) {
+      throw new Error(`GIGACHAT_CHROMIUM_PATH: браузер не найден по пути ${executablePath}. Укажи путь к chromium или google-chrome.`);
     }
     throw error;
   }
@@ -704,8 +722,8 @@ async function openHome(context) {
   await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
 }
 
-async function login(profile) {
-  const context = await launchBrowser(profile, false);
+async function login(profile, browserOptions) {
+  const context = await launchBrowser(profile, { ...browserOptions, headless: false });
   const closed = once(context, 'close');
   const stop = () => { void context.close().catch(() => {}); };
   process.once('SIGTERM', stop);
@@ -722,7 +740,8 @@ async function login(profile) {
 }
 
 async function serve(config, profile) {
-  const { host, port, state, headless, maxPending, timeoutMs } = config;
+  const { host, port, state, headless, maxPending, timeoutMs, guest, sandbox, chromiumPath } = config;
+  const browserOptions = { sandbox, executablePath: chromiumPath };
   const keys = await openApiKeys(state);
   const connectHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
   const address = `http://${connectHost.includes(':') ? `[${connectHost}]` : connectHost}:${port}`;
@@ -730,7 +749,7 @@ async function serve(config, profile) {
   let stopping = false;
   const bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent) => {
     if (!context || stopping) throw new BridgeError(503, 'Chromium сейчас недоступен.');
-    return askGigachat(context, prompt, signal, chat, onSent);
+    return askGigachat(context, prompt, signal, chat, onSent, { guest });
   }, createChatStore(join(state, 'sessions')), {
     ready: () => Boolean(context) && !stopping,
     maxPending,
@@ -762,7 +781,7 @@ async function serve(config, profile) {
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   try {
-    context = await launchBrowser(profile, headless);
+    context = await launchBrowser(profile, { ...browserOptions, headless });
   } catch (error) {
     bridge.close();
     if (stopping) return;
@@ -781,6 +800,9 @@ async function serve(config, profile) {
     }
   });
   console.log(`Мост запущен: ${address}/v1`);
+  console.log(guest
+    ? 'Доступ: гостевой чат ГигаЧата без входа в аккаунт.'
+    : 'Доступ: только аккаунт из профиля Chromium.');
   if (!headless) {
     try {
       await openHome(context);
@@ -800,7 +822,8 @@ async function main() {
   }
   const profile = join(config.state, 'chromium');
   await mkdir(profile, { recursive: true, mode: 0o700 });
-  if (loginMode) await login(profile);
+  const browserOptions = { sandbox: config.sandbox, executablePath: config.chromiumPath };
+  if (loginMode) await login(profile, browserOptions);
   else await serve(config, profile);
 }
 

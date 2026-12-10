@@ -19,22 +19,38 @@ export function dataDirectory(env = process.env) {
   return resolve(env.GIGACHAT_DATA_DIR || join(dataHome, 'gigachat-web-bridge'));
 }
 
+function flag(env, name, fallback) {
+  const value = env[name]?.toLowerCase();
+  if (value === undefined) return fallback;
+  if (['1', 'true', 'yes', 'on'].includes(value)) return true;
+  if (['0', 'false', 'no', 'off'].includes(value)) return false;
+  throw new Error(`${name}: ожидается 1/0 или true/false.`);
+}
+
 export function loadServerConfig(env = process.env) {
   const host = env.GIGACHAT_HOST ?? '127.0.0.1';
   if (!isIP(host) && !/^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(host)) {
     throw new Error('GIGACHAT_HOST: укажи IP-адрес или имя хоста.');
   }
   const display = Boolean(env.DISPLAY || env.WAYLAND_DISPLAY);
-  const mode = env.GIGACHAT_HEADLESS?.toLowerCase();
-  if (mode !== undefined && !['0', '1', 'true', 'false'].includes(mode)) {
-    throw new Error('GIGACHAT_HEADLESS: ожидается 1/0 или true/false.');
+  const headless = flag(env, 'GIGACHAT_HEADLESS', !display);
+  const guestMode = env.GIGACHAT_GUEST?.toLowerCase();
+  if (guestMode !== undefined && !['auto', '1', '0', 'true', 'false', 'yes', 'no', 'on', 'off'].includes(guestMode)) {
+    throw new Error('GIGACHAT_GUEST: ожидается auto, 1/0 или true/false.');
+  }
+  const chromiumPath = env.GIGACHAT_CHROMIUM_PATH;
+  if (chromiumPath !== undefined && !chromiumPath.startsWith('/')) {
+    throw new Error('GIGACHAT_CHROMIUM_PATH: нужен абсолютный путь к исполняемому файлу Chromium.');
   }
   return {
     host,
     port: integer(env, 'GIGACHAT_PORT', 8765, 1, 65_535),
     state: dataDirectory(env),
     display,
-    headless: mode === undefined ? !display : mode === '1' || mode === 'true',
+    headless,
+    guest: guestMode === undefined || guestMode === 'auto' ? true : flag(env, 'GIGACHAT_GUEST', true),
+    sandbox: flag(env, 'GIGACHAT_CHROMIUM_SANDBOX', false),
+    chromiumPath: chromiumPath || undefined,
     maxPending: integer(env, 'GIGACHAT_MAX_PENDING', 2, 1, 32),
     timeoutMs: integer(env, 'GIGACHAT_TIMEOUT_MS', 300_000, 1_000, 3_600_000),
   };

@@ -1,6 +1,8 @@
 # GigaChat Web Bridge
 
-Мост поднимает **OpenAI-совместимый Chat Completions API** поверх веб-чата ГигаЧата. В клиенте укажи базовый URL с `/v1`, ключ моста и модель `gigachat`. Один экземпляр использует один браузерный профиль и аккаунт ГигаЧата.
+Мост поднимает **OpenAI-совместимый Chat Completions API** поверх веб-чата ГигаЧата. В клиенте укажи базовый URL с `/v1`, ключ моста и модель `gigachat`.
+
+По умолчанию мост работает **без аккаунта**: открывает giga.chat в headless Chromium, попадает в гостевой чат и отвечает через него. Вход в Сбер ID нужен только если хочешь аккаунт с его лимитами и историей — тогда задай `GIGACHAT_GUEST=0` и один раз войди в профиль.
 
 | Запрос | Назначение |
 | --- | --- |
@@ -15,34 +17,65 @@
 
 SSE выдаёт готовый ответ после завершения генерации в браузере. Веб-чат принимает текст, поэтому API не предоставляет изображения, точный контроль `temperature`/`max_tokens` или `/v1/responses`.
 
-## Установка на VPS (Debian/Ubuntu)
+## Установка на любом Linux
 
-Нужен Node.js **22.18+** в `/usr/bin/node` (или укажи его путь в `ExecStart`). Скопируй каталог проекта без `node_modules` в `/opt/gigachat-web-bridge`.
+Один скрипт сам определяет дистрибутив и ставит всё нужное: Node.js 22, системные библиотеки Chromium, службу и каталоги данных. Поддерживаются Debian/Ubuntu, Fedora/RHEL/Rocky/Alma, Arch, openSUSE и Alpine.
 
 ```sh
-sudo useradd --system --user-group --create-home \
-  --home-dir /var/lib/gigachat-web-bridge --shell /usr/sbin/nologin gigachat
-sudo chmod 0700 /var/lib/gigachat-web-bridge
-cd /opt/gigachat-web-bridge
-sudo npm ci --omit=dev
-sudo node node_modules/playwright/cli.js install-deps chromium
-sudo -H -u gigachat env PLAYWRIGHT_BROWSERS_PATH=/var/lib/gigachat-web-bridge/browsers \
-  node node_modules/playwright/cli.js install --no-shell chromium
-sudo install -m 0644 deploy/gigachat-web-bridge.service /etc/systemd/system/
-sudo systemctl daemon-reload
+sudo sh deploy/install.sh
 ```
 
-### Первый вход в ГигаЧат
-
-Войди через отдельную команду `npm run login` с тем же каталогом данных. Если на VPS нет рабочего стола, подключись по SSH с туннелем VNC: `ssh -t -L 5901:127.0.0.1:5901 user@VPS`. В этом SSH-терминале выполни:
+Скрипт клонирует [репозиторий](https://github.com/Gopnik1255/gigachat-web-bridge) в `/opt/gigachat-web-bridge`, выпускает ключ, ставит службу (systemd или OpenRC) и проверяет `/health`. Полезные варианты:
 
 ```sh
-sudo apt-get install -y xvfb x11vnc xauth
+sudo sh deploy/install.sh --source /путь/к/репозиторию   # установка из локальной копии
+sudo sh deploy/install.sh --update                      # обновление из git и перезапуск
+sudo sh deploy/install.sh --dir /srv/bridge --data-dir /srv/bridge-data
+sudo sh deploy/install.sh --no-start                    # только установка
+```
+
+Повторный запуск безопасен: код обновится, служба перезапустится, ключи и профиль останутся на месте.
+
+### Вручную, без скрипта
+
+```sh
+git clone https://github.com/Gopnik1255/gigachat-web-bridge.git /opt/gigachat-web-bridge
+cd /opt/gigachat-web-bridge
+npm ci --omit=dev
+npx playwright install chromium     # на Alpine: apk add chromium
+sudo install -m 0644 deploy/gigachat-web-bridge.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now gigachat-web-bridge
+```
+
+Служба запускает `node bridge.mjs` через `/usr/bin/env node`, поэтому Node.js может лежать в `/usr/local/bin` или `/opt/node22`. Если Chromium лежит не там, где ждёт Playwright, укажи `GIGACHAT_CHROMIUM_PATH=/usr/bin/chromium-browser`.
+
+## Гостевой режим (по умолчанию)
+
+`GIGACHAT_GUEST=auto` — мост открывает giga.chat и пользуется гостевым чатом без входа. Ограничения гостя задаёт сам ГигаЧат: меньшее число сообщений и функций, история может очищаться. Когда лимит закончится, API вернёт `403` с подсказкой.
+
+Проверить, что гость отвечает:
+
+```sh
+curl -fsS http://127.0.0.1:8765/v1/chat/completions \
+  -H "Authorization: Bearer $(sudo cat /var/lib/gigachat-web-bridge/bridge.key)" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gigachat","messages":[{"role":"user","content":"Привет!"}]}'
+```
+
+## Режим аккаунта (необязательно)
+
+1. В `/etc/gigachat-web-bridge.env` поставь `GIGACHAT_GUEST=0`.
+2. Один раз войди в профиль Chromium.
+
+Если на сервере нет экрана, проще перенести готовый профиль с компьютера: выполни `npm run login` в локальной копии проекта, войди в ГигаЧат, закрой браузер и скопируй `~/.local/share/gigachat-web-bridge/chromium/` на сервер в `/var/lib/gigachat-web-bridge/chromium/` (мост при этом должен быть остановлен). Альтернатива — VNC:
+
+```sh
+ssh -t -L 5901:127.0.0.1:5901 user@VPS
+sudo apt-get install -y xvfb x11vnc xauth        # или аналог в своём дистрибутиве
 sudo systemctl stop gigachat-web-bridge
-sudo -H -u gigachat x11vnc -storepasswd
 cd /opt/gigachat-web-bridge
 sudo -H -u gigachat env GIGACHAT_DATA_DIR=/var/lib/gigachat-web-bridge \
-  PLAYWRIGHT_BROWSERS_PATH=/var/lib/gigachat-web-bridge/browsers \
+  GIGACHAT_GUEST=0 PLAYWRIGHT_BROWSERS_PATH=/var/lib/gigachat-web-bridge/browsers \
   xvfb-run -a --server-args='-screen 0 1280x900x24' sh -c '
     x11vnc -localhost -rfbport 5901 -display "$DISPLAY" -auth "$XAUTHORITY" \
       -rfbauth "$HOME/.vnc/passwd" -forever &
@@ -52,21 +85,18 @@ sudo -H -u gigachat env GIGACHAT_DATA_DIR=/var/lib/gigachat-web-bridge \
   '
 ```
 
-Открой VNC-клиент на своём компьютере по адресу `127.0.0.1:5901`, войди в веб-ГигаЧат в Chromium, закрой браузер и запусти службу:
+Открой VNC-клиент по адресу `127.0.0.1:5901`, войди в ГигаЧат, закрой браузер и запусти службу:
 
 ```sh
-sudo systemctl enable --now gigachat-web-bridge
-sudo journalctl -u gigachat-web-bridge -n 30 --no-pager
+sudo systemctl start gigachat-web-bridge
 curl -fsS http://127.0.0.1:8765/health
 ```
 
-Если вход истёк и API отвечает `403`, повтори вход с этим же профилем. Исходный ключ создаётся в `/var/lib/gigachat-web-bridge/bridge.key`; для остальных клиентов [выпускай отдельные ключи](#управление-ключами-api).
+Когда сессия истечёт, API начнёт отвечать `403` — повтори вход тем же профилем.
 
 ### Подключение клиентов
 
 Служба слушает `127.0.0.1:8765`. Для доступа снаружи направь домен на VPS и используй [пример Caddyfile](deploy/Caddyfile.example) с HTTPS. В приложении укажи `https://api.example.com/v1`, свой ключ и `gigachat`.
-
-Пример запроса из клиента:
 
 ```sh
 curl -fsS https://api.example.com/v1/chat/completions \
@@ -77,26 +107,17 @@ curl -fsS https://api.example.com/v1/chat/completions \
 
 ## Управление ключами API
 
-Из каталога проекта:
-
 ```sh
+cd /opt/gigachat-web-bridge
 npm run keys -- create "Open WebUI"
 npm run keys -- list
 npm run keys -- rotate "$KEY_ID"
 npm run keys -- revoke "$KEY_ID"
 ```
 
-Для службы systemd запускай команды тем же пользователем и с тем же каталогом данных:
+`create` и `rotate` показывают секрет один раз. Для `rotate` и `revoke` подставь `KEY_ID` из `list`. Ключи действуют сразу: после `rotate` или `revoke` старый секрет не проходит авторизацию в новых запросах. В `api-keys.sqlite` хранятся хеши, имена и даты, без текста выданных ключей. Чаты разных именованных ключей разделены даже при одинаковом `X-GigaChat-Session-Id`.
 
-```sh
-cd /opt/gigachat-web-bridge
-sudo -H -u gigachat env GIGACHAT_DATA_DIR=/var/lib/gigachat-web-bridge \
-  npm run keys -- create "Open WebUI"
-```
-
-`create` и `rotate` показывают секрет один раз. Для `rotate` и `revoke` подставь в `KEY_ID` идентификатор из `list`. Ключи действуют сразу: после `rotate` или `revoke` старый секрет не проходит авторизацию в новых запросах. В `api-keys.sqlite` хранятся хеши, имена и даты, без текста выданных ключей. Ротация сохраняет ID ключа и связанный с ним контекст. Чаты разных именованных ключей разделены даже при одинаковом `X-GigaChat-Session-Id`.
-
-Существующий `bridge.key` импортируется как `default` и продолжает работать. Если отзовёшь или ротируешь `default`, исходный файл больше не даёт доступ: укажи действующий ключ в клиентах. Если задан `GIGACHAT_API_KEY` или `GIGACHAT_API_KEY_FILE`, он заменяет `default`; этот ключ меняется через настройки службы.
+Исходный ключ из `bridge.key` импортируется как `default` и продолжает работать. Если отзовёшь или ротируешь `default`, сам файл больше не даёт доступ. Если задан `GIGACHAT_API_KEY` или `GIGACHAT_API_KEY_FILE`, он заменяет `default`.
 
 ## Настройки сервера
 
@@ -107,7 +128,22 @@ sudo -H -u gigachat env GIGACHAT_DATA_DIR=/var/lib/gigachat-web-bridge \
 | `GIGACHAT_HOST` | `127.0.0.1`; `0.0.0.0` привяжет сервер ко всем IPv4-интерфейсам |
 | `GIGACHAT_PORT` | `8765` |
 | `GIGACHAT_HEADLESS` | `1` без графического экрана; в systemd задано `1` |
+| `GIGACHAT_GUEST` | `auto` — гостевой чат без входа; `0` — только аккаунт из профиля |
+| `GIGACHAT_CHROMIUM_SANDBOX` | `0` — Chromium запускается вне песочницы (нужно на VPS без user namespaces); `1` — включить песочницу |
+| `GIGACHAT_CHROMIUM_PATH` | Не задан — Playwright использует свой Chromium; укажи путь к системному браузеру |
 | `GIGACHAT_DATA_DIR` | `~/.local/share/gigachat-web-bridge` (с учётом `XDG_DATA_HOME`); в systemd `/var/lib/gigachat-web-bridge` |
 | `GIGACHAT_API_KEY` или `GIGACHAT_API_KEY_FILE` | Файл `bridge.key` в каталоге данных, создаётся при первом запуске |
 | `GIGACHAT_MAX_PENDING` | `2` (один запрос в браузере, остальные ждут); при заполнении очереди API отвечает `429` |
 | `GIGACHAT_TIMEOUT_MS` | `300000` на один запрос после выхода из очереди |
+
+Chromium запускается с `--no-sandbox`: это позволяет работать в контейнерах и на VPS, где user namespaces запрещены. Браузер открывает только giga.chat в отдельном профиле, но не держи на этой машине чужие чувствительные данные.
+
+## Поддерживаемые системы
+
+| Дистрибутив | Node.js | Chromium |
+| --- | --- | --- |
+| Debian, Ubuntu | Портативный Node 22 из nodejs.org | Playwright |
+| Fedora, RHEL, Rocky, Alma | Портативный Node 22 | Playwright |
+| Arch, openSUSE | Портативный Node 22 | Playwright |
+| Alpine (musl) | `apk add nodejs` (нужен 22+) | Системный `chromium` через `GIGACHAT_CHROMIUM_PATH` |
+| Прочие | Своими силами, нужен Node 22.18+ | `npx playwright install chromium` |

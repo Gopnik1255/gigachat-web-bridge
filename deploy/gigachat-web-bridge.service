@@ -13,9 +13,11 @@ StateDirectoryMode=0700
 UMask=0077
 Environment=GIGACHAT_DATA_DIR=/var/lib/gigachat-web-bridge
 Environment=GIGACHAT_HEADLESS=1
-Environment=PLAYWRIGHT_BROWSERS_PATH=/var/lib/gigachat-web-bridge/browsers
+Environment=GIGACHAT_GUEST=auto
+Environment=GIGACHAT_CHROMIUM_SANDBOX=0
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-/etc/gigachat-web-bridge.env
-ExecStart=/usr/bin/node bridge.mjs
+ExecStart=/usr/bin/env node bridge.mjs
 Restart=on-failure
 RestartSec=3s
 KillMode=mixed
