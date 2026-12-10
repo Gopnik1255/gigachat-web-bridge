@@ -20,7 +20,7 @@ const HISTORY_CALL_LABEL = 'Запрос инструментов OpenCode:';
 const HISTORY_NOTE = 'Служебные строки истории о прошлых вызовах инструментов не повторяй в ответе: это записи о выполненных действиях, а не формат ответа.';
 const CLARIFY_REMINDER = 'Если у задачи есть несколько разумных путей, сначала предложи 2–3 варианта и спроси, какой выбрать, вместо того чтобы выбирать за пользователя.';
 const ANSWER_IDLE_MS = 150_000;
-const NO_ANSWER_MS = 25_000;
+const NO_ANSWER_MS = 60_000;
 const WEB_RETRY_DELAYS = [500, 1_000];
 const COMPOSER = '#chat-input-textarea';
 const SEND = 'form button[aria-label="Отправить"]';
@@ -795,11 +795,17 @@ export function createBridge(credential, ask, store, {
       request.resume();
       if (response.destroyed) return;
       const known = error instanceof BridgeError;
-      if (!known) console.error(`Ошибка браузерного моста: ${error.name}: ${error.message}\n${String(error.stack).split('\n').slice(0, 5).join('\n')}`);
+      if (!known && !(error instanceof ChatUnavailable)) {
+        console.error(`Ошибка браузерного моста: ${error.name}: ${error.message}\n${String(error.stack).split('\n').slice(0, 5).join('\n')}`);
+      }
       if (error.status === 429) response.setHeader('Retry-After', '5');
-      sendJson(response, known ? error.status : 422, {
+      const status = known ? error.status : error instanceof ChatUnavailable ? 503 : 422;
+      const message = known ? error.message
+        : error instanceof ChatUnavailable ? 'ГигаЧат не открыл чат. Повтори запрос.'
+        : 'Ошибка браузера. Проверь открытое окно Chromium.';
+      sendJson(response, status, {
         error: {
-          message: known ? error.message : 'Ошибка браузера. Проверь открытое окно Chromium.',
+          message,
           type: error.status === 429 ? 'rate_limit_error' : 'gigachat_web_error',
         },
       });
