@@ -310,7 +310,10 @@ function newTurns(turns, previous = []) {
 
 function toolInstructions(protocol, catalogue, previous) {
   if (!protocol) return previous ? ['Инструменты OpenCode недоступны для этого ответа.'] : [];
-  const example = JSON.stringify({ type: 'tool_call', nonce: protocol.nonce, name: null, arguments: null });
+  const sample = protocol.tools.values().next().value;
+  const sampleArgs = Object.fromEntries(Object.entries(sample?.parameters?.properties ?? {}).slice(0, 1)
+    .map(([key, schema]) => [key, schema?.type === 'string' ? 'значение' : 0]));
+  const example = JSON.stringify({ type: 'tool_call', nonce: protocol.nonce, name: sample?.name ?? 'имя_инструмента', arguments: sampleArgs });
   const known = new Map(previous);
   const changed = catalogue.filter(([name, hash]) => hash !== known.get(name)).map(([name]) => protocol.tools.get(name));
   const requirement = protocol.required ? 'Вызов инструмента обязателен.' : 'Если инструменты больше не нужны, ответь обычным текстом.';
@@ -320,6 +323,7 @@ function toolInstructions(protocol, catalogue, previous) {
     if (changed.length) instructions.push('Новые или обновлённые инструменты OpenCode:', ...changed.map(tool => JSON.stringify(tool)));
     if (removed.length) instructions.push(`Сейчас недоступны: ${removed.join(', ')}.`);
     instructions.push(HISTORY_NOTE);
+    instructions.push('В конце вызова ровно две закрывающие скобки: одна для arguments, вторая для всего объекта.');
     instructions.push(`Для этого ответа используй текущий идентификатор вызова: ${JSON.stringify({ nonce: protocol.nonce })}. ${requirement}`);
     return [instructions.join('\n')];
   }
@@ -332,6 +336,7 @@ function toolInstructions(protocol, catalogue, previous) {
     example,
     '```',
     'Укажи name из списка и объект arguments по его схеме. Сохрани nonce. Вызывай по одному инструменту, следующий шаг делай после результата.',
+    'В конце вызова ровно две закрывающие скобки: одна закрывает arguments, вторая — весь объект вызова. Третья ломает JSON.',
     HISTORY_NOTE,
     'Когда нужно выполнить действие, запроси инструмент, не ограничивайся советом. Подтверждай выполнение по полученному результату.',
     requirement,
@@ -444,6 +449,18 @@ function parseLooseJson(text) {
     .replace(/[«»„“”‟″](\\*\s*[:,}\]])/g, '"$1'));
 }
 
+// Модель иногда добавляет лишние закрывающие скобки в конце вызова.
+function parseTolerantJson(text) {
+  const direct = parseLooseJson(text);
+  if (direct !== undefined) return direct;
+  let candidate = text.trim();
+  for (let extra = 1; extra <= 3 && /[}\]]$/.test(candidate); extra++) {
+    candidate = candidate.slice(0, -1).trimEnd();
+    const value = parseLooseJson(candidate);
+    if (value !== undefined) return value;
+  }
+}
+
 // GigaChat иногда повторяет служебную строку истории вместо блока вызова.
 // Разбираем такой ответ, чтобы вызов не потерялся и не ушёл клиенту текстом.
 function echoedToolCalls(answer, protocol) {
@@ -454,7 +471,7 @@ function echoedToolCalls(answer, protocol) {
   const end = Math.max(tail.lastIndexOf(']'), tail.lastIndexOf('}'));
   if (start === -1 || end <= start) return [];
   const payload = tail.slice(start, end + 1);
-  const value = parseLooseJson(payload);
+  const value = parseTolerantJson(payload);
   const list = Array.isArray(value) ? value : [value];
   const calls = [];
   for (const item of list) {
@@ -483,10 +500,11 @@ function parseToolCall(answer, protocol, plain = answer) {
   const fenced = /^(`{3,}|~{3,})[ \t]*[\w.+#-]*[ \t]*\r?\n([\s\S]+?)\r?\n\1$/i.exec(text);
   // For a bare reply, DOM text avoids escapes added when converting to Markdown.
   const plainText = withoutJsonLabel(plain);
-  const payloads = [fenced?.[2], blockToolCall(answer), plainText].filter(value => value !== undefined);
+  const block = blockToolCall(answer);
+  const payloads = [fenced?.[2], block, plainText].filter(value => value !== undefined);
   let action;
   for (const candidate of payloads) {
-    const parsed = parseLooseJson(candidate.trim());
+    const parsed = parseTolerantJson(candidate.trim());
     if (parsed?.type === 'tool_call') {
       action = parsed;
       break;
@@ -498,9 +516,9 @@ function parseToolCall(answer, protocol, plain = answer) {
     if (answer.includes(HISTORY_CALL_LABEL) && /["«]function["»]\s*:/.test(answer)) {
       throw new BridgeError(422, 'ГигаЧат пересказал прошлый вызов вместо нового.');
     }
-    if (plainText.startsWith('{') && plainText.includes(protocol.nonce) && /\btool\\?_call\b/.test(plainText)) {
-      throw new BridgeError(422, 'Сайт исказил JSON вызова инструмента.');
-    }
+    const broken = [fenced?.[2], block, plainText.startsWith('{') ? plainText : undefined]
+      .some(value => typeof value === 'string' && value.includes(protocol.nonce) && /\btool\\?_call\b/.test(value));
+    if (broken) throw new BridgeError(422, 'Сайт исказил JSON вызова инструмента.');
     if (protocol.required) throw new BridgeError(422, 'ГигаЧат не вернул обязательный вызов инструмента.');
     return;
   }

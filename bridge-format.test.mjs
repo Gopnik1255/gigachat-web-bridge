@@ -370,3 +370,24 @@ test('находит вызов в блоке кода после пояснен
   assertShellCall(result);
   assert.equal(result.attempts, 1);
 });
+
+test('срезает лишнюю закрывающую скобку в вызове', async t => {
+  const plain = await complete(t, call => `${JSON.stringify(call)}}`);
+  assertShellCall(plain);
+  assert.equal(plain.attempts, 1);
+
+  const fenced = await complete(t, call => `Сейчас прочитаю.\n\n\`\`\`json\n${JSON.stringify(call)}}\n\`\`\``);
+  assertShellCall(fenced);
+  assert.equal(fenced.attempts, 1);
+});
+
+test('шаблон вызова показывает вложенные аргументы и две скобки', async t => {
+  let prompt = '';
+  const request = await startBridge(t, async text => {
+    prompt = text;
+    return 'Готово.';
+  });
+  await request([{ role: 'user', content: 'Прочитай файл.' }], { tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }] });
+  assert.match(prompt, /"arguments":\{"path":"значение"\}/);
+  assert.match(prompt, /ровно две закрывающие скобки/);
+});
