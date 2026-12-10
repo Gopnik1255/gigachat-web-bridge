@@ -338,3 +338,29 @@ test('clarify=off убирает просьбу уточнять, clarify=auto �
   await auto([{ role: 'user', content: 'Третий.' }], { openCode: true });
   assert.equal(prompts[2], `${prefix}\n\nТретий.`);
 });
+
+test('восстанавливает вызов, если ГигаЧат пересказал служебную строку истории', async t => {
+  const echo = call => `Запрос инструментов OpenCode: ${JSON.stringify([{
+    id: 'call_old', type: 'function',
+    function: { name: 'shell', arguments: JSON.stringify(call.arguments) },
+  }])}`;
+  const plain = await complete(t, echo);
+  assertShellCall(plain);
+  assert.equal(plain.attempts, 1);
+
+  const curly = call => `Запрос инструментов OpenCode: [{«id»:«call_old»,«type»:«function»,«function»:{«name»:«shell»,«arguments»:${JSON.stringify(JSON.stringify(call.arguments))}}}]`;
+  const recovered = await complete(t, curly);
+  assertShellCall(recovered);
+  assert.equal(recovered.attempts, 1);
+});
+
+test('повторяет запрос, если ГигаЧат вернул ошибку генерации', async t => {
+  const failure = 'При генерации ответа произошла ошибка. Попробуйте отправить сообщение повторно или поделите отправленное сообщение на несколько частей.';
+  const ok = await complete(t, (call, attempt) => attempt === 1 ? failure : `json\n${JSON.stringify(call)}`);
+  assertShellCall(ok);
+  assert.equal(ok.attempts, 2);
+
+  const dead = await complete(t, () => failure);
+  assert.equal(dead.status, 502);
+  assert.equal(dead.attempts, 3);
+});

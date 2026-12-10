@@ -16,8 +16,11 @@ const MODEL_INFO = { id: MODEL, object: 'model', created: 0, owned_by: 'gigachat
 const BODY_LIMIT = 4 * 1024 * 1024;
 const WEB_MESSAGE_LIMIT = 100_000;
 const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
+const HISTORY_CALL_LABEL = 'Запрос инструментов OpenCode:';
+const HISTORY_NOTE = 'Служебные строки истории о прошлых вызовах инструментов не повторяй в ответе: это записи о выполненных действиях, а не формат ответа.';
 const CLARIFY_REMINDER = 'Если у задачи есть несколько разумных путей, сначала предложи 2–3 варианта и спроси, какой выбрать, вместо того чтобы выбирать за пользователя.';
 const ANSWER_IDLE_MS = 150_000;
+const WEB_RETRY_DELAYS = [500, 1_000];
 const COMPOSER = '#chat-input-textarea';
 const SEND = 'form button[aria-label="Отправить"]';
 const STOP = 'form :is(button[aria-label^="Остановить"], [data-testid="cancelBtn"]):visible';
@@ -226,7 +229,7 @@ function turnFrom(message) {
   const calls = message.role === 'assistant' && Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const content = messageText(message.content ?? (calls.length ? '' : undefined)).replace(/\r\n?/g, '\n');
   const label = message.role === 'tool' && message.tool_call_id ? `${role} (${message.tool_call_id})` : role;
-  const text = calls.length ? `${content}\nЗапрос инструментов OpenCode: ${JSON.stringify(calls)}` : content;
+  const text = calls.length ? `${content}\n${HISTORY_CALL_LABEL} ${JSON.stringify(calls)}` : content;
   const callKeys = calls.map(call => [call?.id, call?.function?.name, parseJson(call?.function?.arguments) ?? call?.function?.arguments]);
   return {
     role: message.role,
@@ -301,6 +304,7 @@ function toolInstructions(protocol, catalogue, previous) {
     const instructions = [];
     if (changed.length) instructions.push('Новые или обновлённые инструменты OpenCode:', ...changed.map(tool => JSON.stringify(tool)));
     if (removed.length) instructions.push(`Сейчас недоступны: ${removed.join(', ')}.`);
+    instructions.push(HISTORY_NOTE);
     instructions.push(`Для этого ответа используй текущий идентификатор вызова: ${JSON.stringify({ nonce: protocol.nonce })}. ${requirement}`);
     return [instructions.join('\n')];
   }
@@ -313,6 +317,7 @@ function toolInstructions(protocol, catalogue, previous) {
     example,
     '```',
     'Укажи name из списка и объект arguments по его схеме. Сохрани nonce. Вызывай по одному инструменту, следующий шаг делай после результата.',
+    HISTORY_NOTE,
     'Когда нужно выполнить действие, запроси инструмент, не ограничивайся советом. Подтверждай выполнение по полученному результату.',
     requirement,
     'JSON вызова всегда помещай между отдельными строками ```json и ```. Вне блока сайт меняет кавычки и формат вызова ломается.',
@@ -395,6 +400,59 @@ function parseJson(text) {
   }
 }
 
+function toolCallFor(protocol, name, rawArguments) {
+  const tool = protocol.tools.get(name);
+  if (!tool) throw new BridgeError(422, 'ГигаЧат запросил инструмент, который OpenCode не выдал для этого запроса.');
+  const args = typeof rawArguments === 'string' ? parseJson(rawArguments) : rawArguments;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new BridgeError(422, 'ГигаЧат вернул неверные аргументы инструмента: ожидался объект JSON.');
+  }
+
+  const properties = tool.parameters?.properties;
+  const fileWrite = tool.name === 'write' && properties?.path?.type === 'string' && properties?.content?.type === 'string';
+  if (fileWrite && (typeof args.path !== 'string' || !args.path.trim() || args.path.includes('\0') || typeof args.content !== 'string')) {
+    throw new BridgeError(422, 'ГигаЧат вернул неверные аргументы для write. Нужны путь и текст файла.');
+  }
+  return {
+    id: `call_${randomUUID().replaceAll('-', '')}`,
+    type: 'function',
+    function: { name: tool.name, arguments: JSON.stringify(fileWrite ? { path: args.path, content: args.content } : args) },
+  };
+}
+
+// GigaChat иногда заменяет кавычки типографскими парами «…».
+function parseLooseJson(text) {
+  const direct = parseJson(text);
+  if (direct !== undefined) return direct;
+  return parseJson(text
+    .replace(/([{[,:]\s*\\*)[«»„“”‟″]/g, '$1"')
+    .replace(/[«»„“”‟″](\\*\s*[:,}\]])/g, '"$1'));
+}
+
+// GigaChat иногда повторяет служебную строку истории вместо блока вызова.
+// Разбираем такой ответ, чтобы вызов не потерялся и не ушёл клиенту текстом.
+function echoedToolCalls(answer, protocol) {
+  const at = answer.lastIndexOf(HISTORY_CALL_LABEL);
+  if (at === -1) return [];
+  const tail = answer.slice(at + HISTORY_CALL_LABEL.length);
+  const start = tail.search(/[[{]/);
+  const end = Math.max(tail.lastIndexOf(']'), tail.lastIndexOf('}'));
+  if (start === -1 || end <= start) return [];
+  const payload = tail.slice(start, end + 1);
+  const value = parseLooseJson(payload);
+  const list = Array.isArray(value) ? value : [value];
+  const calls = [];
+  for (const item of list) {
+    const fn = item?.function ?? item?.tool_call?.function;
+    if (typeof fn?.name !== 'string' || !protocol.tools.has(fn.name)) continue;
+    const raw = item?.function === undefined ? item?.arguments : fn.arguments;
+    const args = typeof raw === 'string' ? parseLooseJson(raw) : raw;
+    if (!args || typeof args !== 'object' || Array.isArray(args)) continue;
+    calls.push(toolCallFor(protocol, fn.name, args));
+  }
+  return calls;
+}
+
 function parseToolCall(answer, protocol, plain = answer) {
   if (!protocol) return;
   const text = withoutJsonLabel(answer);
@@ -403,6 +461,11 @@ function parseToolCall(answer, protocol, plain = answer) {
   const payload = fenced?.[2] ?? withoutJsonLabel(plain);
   const action = parseJson(payload);
   if (action?.type !== 'tool_call') {
+    const echoed = echoedToolCalls(answer, protocol);
+    if (echoed.length) return echoed[0];
+    if (answer.includes(HISTORY_CALL_LABEL) && /["«]function["»]\s*:/.test(answer)) {
+      throw new BridgeError(422, 'ГигаЧат пересказал прошлый вызов вместо нового.');
+    }
     if (action === undefined && payload.startsWith('{') && payload.includes(protocol.nonce) && /\btool\\?_call\b/.test(payload)) {
       throw new BridgeError(422, 'Сайт исказил JSON вызова инструмента.');
     }
@@ -418,21 +481,12 @@ function parseToolCall(answer, protocol, plain = answer) {
 
   const tool = protocol.tools.get(action.name);
   if (!tool) throw new BridgeError(422, 'ГигаЧат запросил инструмент, который OpenCode не выдал для этого запроса.');
-  const args = typeof action.arguments === 'string' ? parseJson(action.arguments) : action.arguments;
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
-    throw new BridgeError(422, 'ГигаЧат вернул неверные аргументы инструмента: ожидался объект JSON.');
-  }
+  return toolCallFor(protocol, tool.name, action.arguments);
+}
 
-  const properties = tool.parameters?.properties;
-  const fileWrite = tool.name === 'write' && properties?.path?.type === 'string' && properties?.content?.type === 'string';
-  if (fileWrite && (typeof args.path !== 'string' || !args.path.trim() || args.path.includes('\0') || typeof args.content !== 'string')) {
-    throw new BridgeError(422, 'ГигаЧат вернул неверные аргументы для write. Нужны путь и текст файла.');
-  }
-  return {
-    id: `call_${randomUUID().replaceAll('-', '')}`,
-    type: 'function',
-    function: { name: tool.name, arguments: JSON.stringify(fileWrite ? { path: args.path, content: args.content } : args) },
-  };
+function failedReply(reply) {
+  const text = typeof reply === 'string' ? reply : reply?.text ?? '';
+  return /При генерации ответа произошла ошибка|Попробуйте отправить сообщение повторно/i.test(text);
 }
 
 async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
@@ -453,8 +507,16 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
     return { answer: text, toolCall: parseToolCall(text, protocol, plain) };
   };
   try {
-    const reply = await ask(prompt, signal, chat, rememberPrompt);
-    await rememberPrompt();
+    let reply;
+    for (let attempt = 0; ; attempt++) {
+      reply = await ask(prompt, signal, chat, rememberPrompt);
+      await rememberPrompt();
+      if (!failedReply(reply)) break;
+      if (attempt === WEB_RETRY_DELAYS.length) {
+        throw new BridgeError(502, 'ГигаЧат не смог сгенерировать ответ. Повтори запрос.');
+      }
+      await new Promise(resolve => setTimeout(resolve, WEB_RETRY_DELAYS[attempt]));
+    }
     let result;
     try {
       result = decode(reply);
@@ -462,7 +524,9 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
       if (!(error instanceof BridgeError)) throw error;
       const correction = `Вызов не распознан. Используй только инструмент из списка и nonce ${protocol.nonce}. Верни один блок: строка \`\`\`json, затем объект JSON с обычными двойными кавычками, затем строка \`\`\`. Сохрани аргументы в точности по задаче.`;
       const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
-      result = decode(await ask(retryPrompt, signal, chat));
+      const retryReply = await ask(retryPrompt, signal, chat);
+      if (failedReply(retryReply)) throw new BridgeError(502, 'ГигаЧат не смог сгенерировать ответ. Повтори запрос.');
+      result = decode(retryReply);
       if (!result.toolCall) throw error;
     }
     if (result.toolCall) {
