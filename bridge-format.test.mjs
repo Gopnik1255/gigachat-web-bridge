@@ -364,3 +364,9 @@ test('повторяет запрос, если ГигаЧат вернул ош
   assert.equal(dead.status, 502);
   assert.equal(dead.attempts, 3);
 });
+
+test('находит вызов в блоке кода после пояснения', async t => {
+  const result = await complete(t, call => `Файл создан.\n\njson\n\n\`\`\`python\n${JSON.stringify(call)}\n\`\`\``);
+  assertShellCall(result);
+  assert.equal(result.attempts, 1);
+});

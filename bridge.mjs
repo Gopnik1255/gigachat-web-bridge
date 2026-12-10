@@ -20,6 +20,7 @@ const HISTORY_CALL_LABEL = 'Запрос инструментов OpenCode:';
 const HISTORY_NOTE = 'Служебные строки истории о прошлых вызовах инструментов не повторяй в ответе: это записи о выполненных действиях, а не формат ответа.';
 const CLARIFY_REMINDER = 'Если у задачи есть несколько разумных путей, сначала предложи 2–3 варианта и спроси, какой выбрать, вместо того чтобы выбирать за пользователя.';
 const ANSWER_IDLE_MS = 150_000;
+const NO_ANSWER_MS = 25_000;
 const WEB_RETRY_DELAYS = [500, 1_000];
 const COMPOSER = '#chat-input-textarea';
 const SEND = 'form button[aria-label="Отправить"]';
@@ -95,6 +96,7 @@ async function readAnswer(page, previousCount, signal, guest) {
     if (idle >= ANSWER_IDLE_MS) {
       throw new BridgeError(422, 'ГигаЧат не показывает признаков генерации и не вернул готовый ответ.');
     }
+    if (!wasGenerating && idle >= NO_ANSWER_MS) throw new ChatUnavailable();
     await delay(250, undefined, { signal });
   }
 }
@@ -458,20 +460,37 @@ function echoedToolCalls(answer, protocol) {
   return calls;
 }
 
+// Модель иногда добавляет пояснение перед блоком вызова — берём последний
+// блок кода, если он не помечен как пример.
+function blockToolCall(answer) {
+  const blocks = [...answer.matchAll(/(`{3,}|~{3,})[ \t]*[\w.+#-]*[ \t]*\r?\n([\s\S]+?)\r?\n\1/g)];
+  const block = blocks.at(-1);
+  if (!block || /пример|example|образец|формат/i.test(answer.slice(0, block.index))) return;
+  return block[2];
+}
+
 function parseToolCall(answer, protocol, plain = answer) {
   if (!protocol) return;
   const text = withoutJsonLabel(answer);
   const fenced = /^(`{3,}|~{3,})[ \t]*[\w.+#-]*[ \t]*\r?\n([\s\S]+?)\r?\n\1$/i.exec(text);
   // For a bare reply, DOM text avoids escapes added when converting to Markdown.
-  const payload = fenced?.[2] ?? withoutJsonLabel(plain);
-  const action = parseJson(payload);
+  const plainText = withoutJsonLabel(plain);
+  const payloads = [fenced?.[2], blockToolCall(answer), plainText].filter(value => value !== undefined);
+  let action;
+  for (const candidate of payloads) {
+    const parsed = parseLooseJson(candidate.trim());
+    if (parsed?.type === 'tool_call') {
+      action = parsed;
+      break;
+    }
+  }
   if (action?.type !== 'tool_call') {
     const echoed = echoedToolCalls(answer, protocol);
     if (echoed.length) return echoed[0];
     if (answer.includes(HISTORY_CALL_LABEL) && /["«]function["»]\s*:/.test(answer)) {
       throw new BridgeError(422, 'ГигаЧат пересказал прошлый вызов вместо нового.');
     }
-    if (action === undefined && payload.startsWith('{') && payload.includes(protocol.nonce) && /\btool\\?_call\b/.test(payload)) {
+    if (plainText.startsWith('{') && plainText.includes(protocol.nonce) && /\btool\\?_call\b/.test(plainText)) {
       throw new BridgeError(422, 'Сайт исказил JSON вызова инструмента.');
     }
     if (protocol.required) throw new BridgeError(422, 'ГигаЧат не вернул обязательный вызов инструмента.');
@@ -736,7 +755,14 @@ export function createBridge(credential, ask, store, {
           reminder,
         });
         try {
-          if (!sessionID) return await complete();
+          if (!sessionID) {
+            try {
+              return await complete();
+            } catch (error) {
+              if (!(error instanceof ChatUnavailable)) throw error;
+              return await complete();
+            }
+          }
           const chat = await sessionChat(cacheID, sessionID, namespace);
           try {
             return await complete(chat);
