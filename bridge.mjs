@@ -151,11 +151,16 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
     const previousCount = await page.locator(ASSISTANT).count();
     signal.throwIfAborted();
     try {
-      await page.locator(SEND).first().click({ timeout: 8_000 });
+      await page.locator(SEND).first().click({ timeout: 12_000 });
     } catch (error) {
       if (error.name !== 'TimeoutError') throw error;
       if (await needsLogin(page, guest)) throw loginRequired(guest);
-      throw new BridgeError(422, 'Кнопка отправки в ГигаЧате недоступна. Проверь вкладку в Chromium.');
+      // Кнопка бывает перекрыта баннером или ещё не активна — отправляем с клавиатуры.
+      await input.press('Enter', { timeout: 5_000 }).catch(() => {
+        throw new BridgeError(422, 'Кнопка отправки в ГигаЧате недоступна. Проверь вкладку в Chromium.');
+      });
+      const pending = await input.evaluate(element => element.value.length > 0).catch(() => true);
+      if (pending) throw new BridgeError(422, 'Сообщение не ушло в ГигаЧат. Проверь вкладку в Chromium.');
     }
     sent = true;
     if (chat) chat.url = savedChatURL(page.url()) ?? chat.url;
