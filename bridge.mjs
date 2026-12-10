@@ -96,7 +96,15 @@ async function readAnswer(page, previousCount, signal, guest) {
     if (idle >= ANSWER_IDLE_MS) {
       throw new BridgeError(422, 'ГигаЧат не показывает признаков генерации и не вернул готовый ответ.');
     }
-    if (!wasGenerating && idle >= NO_ANSWER_MS) throw new ChatUnavailable();
+    if (!wasGenerating && idle >= NO_ANSWER_MS) {
+      const state = await page.evaluate(() => ({
+        url: location.href,
+        composer: document.querySelector('#chat-input-textarea')?.value?.length ?? -1,
+        text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 200),
+      })).catch(() => ({}));
+      console.error('Нет ответа в чате:', JSON.stringify(state));
+      throw new ChatUnavailable();
+    }
     await delay(250, undefined, { signal });
   }
 }
