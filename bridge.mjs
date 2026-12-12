@@ -134,6 +134,7 @@ export function looksLikeThinking(text) {
 
 async function ensureFastMode(page) {
   const fast = page.locator('button[role=radio]').filter({ hasText: FAST_MODE }).first();
+  await fast.waitFor({ state: 'attached', timeout: 10_000 }).catch(() => {});
   if (await fast.count() === 0) {
     throw new BridgeError(422, 'Не нашёл переключатель режима ответа: изображения принимает режим «Быстрый ответ».');
   }
@@ -160,6 +161,7 @@ async function restoreDefaultMode(context) {
       await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 20_000 });
       await page.locator(COMPOSER).waitFor({ state: 'visible', timeout: 20_000 });
       const fast = page.locator('button[role=radio]').filter({ hasText: FAST_MODE }).first();
+      await fast.waitFor({ state: 'attached', timeout: 10_000 }).catch(() => {});
       if (await fast.count() === 0 || await fast.getAttribute('aria-checked') !== 'true') return;
       await page.getByText(DEEP_MODE, { exact: true }).last().click({ timeout: 4_000 }).catch(() => {});
       const deep = page.locator('button[role=radio]').filter({ hasText: DEEP_MODE }).first();
