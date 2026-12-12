@@ -303,7 +303,7 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   const stop = page.locator(STOP).first();
   let sent = false;
   let attachmentsDirectory;
-  let previousMode;
+  let switchedMode;
   let cancellation;
   const cancel = () => {
     if (!chat) cancellation ??= page.close().catch(() => {});
@@ -338,7 +338,7 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
 
     if (attachments?.length) {
       attachmentsDirectory = await mkdtemp(join(tmpdir(), 'gigachat-web-'));
-      previousMode = await attachFiles(page, attachments, attachmentsDirectory);
+      switchedMode = await attachFiles(page, attachments, attachmentsDirectory);
     }
 
     const maxLength = await input.evaluate(element => element.maxLength);
@@ -371,7 +371,7 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   } finally {
     signal.removeEventListener('abort', cancel);
     if (cancellation) await cancellation;
-    if (previousMode && !signal.aborted) await restoreDefaultMode(context);
+    if (switchedMode && !signal.aborted) await restoreDefaultMode(context);
     if (attachmentsDirectory) await rm(attachmentsDirectory, { recursive: true, force: true }).catch(() => {});
     if (chat && sent) chat.url = savedChatURL(page.url()) ?? chat.url;
     if (!chat) await page.close().catch(() => {});
