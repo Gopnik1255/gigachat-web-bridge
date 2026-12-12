@@ -33,7 +33,7 @@ const ATTACH_INPUT = 'input[type=file][accept*="application/pdf"]';
 const ATTACH_TOAST = '[class*="NotifyToast"]';
 const THINKING = '[class*="ReplyStatusLine"]:visible';
 const FAST_MODE = 'Быстрый ответ';
-const DEEP_MODE = 'Продуманный ответ';
+const INPUT_MODE_KEY = 'GIGACHAT_INPUT_MODE';
 const ATTACHMENT_LIMIT = 12;
 const ATTACHMENT_TIMEOUT_MS = 20_000;
 const THINKING_TEXT = /Думаю над ответом|Вникаю в суть|Ищу информацию|Анализирую|Генерирую|Составляю ответ|Выполняю/i;
@@ -138,44 +138,25 @@ async function ensureFastMode(page) {
   if (await fast.count() === 0) {
     throw new BridgeError(422, 'Не нашёл переключатель режима ответа: изображения принимает режим «Быстрый ответ».');
   }
-  if (await fast.getAttribute('aria-checked') === 'true') return false;
+  if (await fast.getAttribute('aria-checked') === 'true') return;
+  const previous = await page.evaluate(key => localStorage.getItem(key), INPUT_MODE_KEY).catch(() => null);
   await page.getByText(FAST_MODE, { exact: true }).last().click({ timeout: 5_000 }).catch(() => {
     throw new BridgeError(422, 'Не удалось включить режим «Быстрый ответ» для отправки изображения.');
   });
   for (let attempt = 0; attempt < 20; attempt++) {
-    if (await fast.getAttribute('aria-checked') === 'true') return true;
+    if (await fast.getAttribute('aria-checked') === 'true') return { previous };
     await delay(100);
   }
   throw new BridgeError(422, 'Режим «Быстрый ответ» не включился, изображение не отправлено.');
 }
 
-let modeRestore;
-
-// Режим ответа сохраняется в профиле браузера. После картинки возвращаем
-// «Продуманный ответ», чтобы следующие чаты не теряли глубокую модель.
-async function restoreDefaultMode(context) {
-  if (modeRestore) return modeRestore;
-  modeRestore = (async () => {
-    const page = await context.newPage();
-    try {
-      await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 20_000 });
-      await page.locator(COMPOSER).waitFor({ state: 'visible', timeout: 20_000 });
-      const fast = page.locator('button[role=radio]').filter({ hasText: FAST_MODE }).first();
-      await fast.waitFor({ state: 'attached', timeout: 10_000 }).catch(() => {});
-      if (await fast.count() === 0 || await fast.getAttribute('aria-checked') !== 'true') return;
-      await page.getByText(DEEP_MODE, { exact: true }).last().click({ timeout: 4_000 }).catch(() => {});
-      const deep = page.locator('button[role=radio]').filter({ hasText: DEEP_MODE }).first();
-      for (let attempt = 0; attempt < 20; attempt++) {
-        if (await deep.getAttribute('aria-checked').catch(() => 'false') === 'true') return;
-        await delay(100);
-      }
-    } catch {
-      // Сброс режима не должен ломать уже полученный ответ.
-    } finally {
-      await page.close().catch(() => {});
-    }
-  })().finally(() => { modeRestore = undefined; });
-  return modeRestore;
+// Выбор режима хранится в localStorage профиля. Возвращаем прежнее значение
+// напрямую: в уже отправленном чате переключатель из DOM исчезает.
+async function restoreInputMode(page, previous) {
+  await page.evaluate(({ key, previous }) => {
+    if (previous === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, previous);
+  }, { key: INPUT_MODE_KEY, previous }).catch(() => {});
 }
 
 async function waitForAttachments(page, attachments) {
@@ -208,12 +189,12 @@ async function attachFiles(page, attachments, directory) {
     await writeFile(path, attachment.data);
     paths.push(path);
   }
-  const switched = attachments.some(file => file.kind === 'image') && await ensureFastMode(page);
+  const mode = attachments.some(file => file.kind === 'image') ? await ensureFastMode(page) : undefined;
   const input = page.locator(ATTACH_INPUT).first();
   await input.waitFor({ state: 'attached', timeout: 10_000 });
   await input.setInputFiles(paths, { timeout: 15_000 });
   await waitForAttachments(page, attachments);
-  return switched;
+  return mode;
 }
 
 async function needsLogin(page, guest = false) {
@@ -291,7 +272,7 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   const stop = page.locator(STOP).first();
   let sent = false;
   let attachmentsDirectory;
-  let switchedMode = false;
+  let previousMode;
   let cancellation;
   const cancel = () => {
     if (!chat) cancellation ??= page.close().catch(() => {});
@@ -326,7 +307,7 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
 
     if (attachments?.length) {
       attachmentsDirectory = await mkdtemp(join(tmpdir(), 'gigachat-web-'));
-      switchedMode = await attachFiles(page, attachments, attachmentsDirectory);
+      previousMode = await attachFiles(page, attachments, attachmentsDirectory);
     }
 
     const maxLength = await input.evaluate(element => element.maxLength);
@@ -359,7 +340,7 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   } finally {
     signal.removeEventListener('abort', cancel);
     if (cancellation) await cancellation;
-    if (switchedMode && !signal.aborted) await restoreDefaultMode(context);
+    if (previousMode && !signal.aborted) await restoreInputMode(page, previousMode.previous);
     if (attachmentsDirectory) await rm(attachmentsDirectory, { recursive: true, force: true }).catch(() => {});
     if (chat && sent) chat.url = savedChatURL(page.url()) ?? chat.url;
     if (!chat) await page.close().catch(() => {});
