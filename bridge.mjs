@@ -13,7 +13,14 @@ import { createChatStore, HOME_URL, savedChatURL } from './chat-store.mjs';
 import { loadServerConfig } from './server-config.mjs';
 
 const MODEL = 'gigachat';
-const MODEL_INFO = { id: MODEL, object: 'model', created: 0, owned_by: 'gigachat-web' };
+// Режим ответа ГигаЧата: thinking включает в запросе featureFlags ["REASONING"].
+const MODELS = new Map([
+  ['gigachat', { mode: 'reasoning', name: 'ГигаЧат (Продуманный ответ)', description: 'Подробный ответ с рассуждением.' }],
+  ['gigachat-fast', { mode: 'giga', name: 'ГигаЧат (Быстрый ответ)', description: 'Быстрый ответ без длинного рассуждения.' }],
+]);
+const MODEL_INFO = [...MODELS].map(([id, entry]) => ({
+  id, object: 'model', created: 0, owned_by: 'gigachat-web', name: entry.name, description: entry.description,
+}));
 const BODY_LIMIT = 4 * 1024 * 1024;
 const WEB_MESSAGE_LIMIT = 100_000;
 const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
@@ -33,7 +40,8 @@ const ATTACH_INPUT = 'input[type=file][accept*="application/pdf"]';
 const ATTACH_TOAST = '[class*="NotifyToast"]';
 const THINKING = '[class*="ReplyStatusLine"]:visible';
 const FAST_MODE = 'Быстрый ответ';
-const DEEP_MODE = 'Продуманный ответ';
+const ANSWER_MODE_KEY = 'GIGACHAT_INPUT_MODE';
+const ANSWER_MODE_LABEL = { giga: FAST_MODE, reasoning: 'Продуманный ответ' };
 const ATTACHMENT_LIMIT = 12;
 const ATTACHMENT_TIMEOUT_MS = 20_000;
 const THINKING_TEXT = /Думаю над ответом|Вникаю в суть|Ищу информацию|Анализирую|Генерирую|Составляю ответ|Выполняю/i;
@@ -132,62 +140,28 @@ export function looksLikeThinking(text) {
   return typeof text === 'string' && THINKING_TEXT.test(text);
 }
 
-async function ensureFastMode(page) {
-  const fast = page.locator('button[role=radio]').filter({ hasText: FAST_MODE }).first();
-  await fast.waitFor({ state: 'attached', timeout: 10_000 }).catch(() => {});
-  if (await fast.count() === 0) {
-    throw new BridgeError(422, 'Не нашёл переключатель режима ответа: изображения принимает режим «Быстрый ответ».');
+// Режим ответа хранится в localStorage профиля: страница читает его при
+// отправке. Переключатель со страницы чата пропадает, поэтому пишем значение
+// напрямую, а кнопку нажимаем только если она ещё видна.
+async function applyAnswerMode(page, mode) {
+  const previous = await page.evaluate(key => localStorage.getItem(key), ANSWER_MODE_KEY).catch(() => null);
+  await page.evaluate(({ key, mode }) => localStorage.setItem(key, JSON.stringify({ value: { mode }, expiry: null })),
+    { key: ANSWER_MODE_KEY, mode }).catch(() => {});
+  const label = ANSWER_MODE_LABEL[mode];
+  const radio = page.locator('button[role=radio]').filter({ hasText: label }).first();
+  const visible = await radio.count().catch(() => 0);
+  if (visible && await radio.getAttribute('aria-checked').catch(() => 'false') !== 'true') {
+    await page.getByText(label, { exact: true }).last().click({ timeout: 4_000 }).catch(() => {});
   }
-  if (await fast.getAttribute('aria-checked') === 'true') return false;
-  await page.getByText(FAST_MODE, { exact: true }).last().click({ timeout: 5_000 }).catch(() => {
-    throw new BridgeError(422, 'Не удалось включить режим «Быстрый ответ» для отправки изображения.');
-  });
-  for (let attempt = 0; attempt < 20; attempt++) {
-    if (await fast.getAttribute('aria-checked') === 'true') return true;
-    await delay(100);
-  }
-  throw new BridgeError(422, 'Режим «Быстрый ответ» не включился, изображение не отправлено.');
+  return previous;
 }
 
-let modeRestore;
-
-async function selectedAnswerModes(page) {
-  return page.evaluate(() => [...document.querySelectorAll('button[role=radio]')]
-    .filter(element => /Быстрый ответ|Продуманный ответ/.test(element.textContent || ''))
-    .map(element => ({ text: (element.textContent || '').trim(), checked: element.getAttribute('aria-checked') })));
-}
-
-// Режим ответа сохраняется в профиле, но переключатель исчезает после
-// отправки сообщения. Возвращаем «Продуманный ответ» на свежей странице.
-async function restoreDefaultMode(context) {
-  if (modeRestore) return modeRestore;
-  modeRestore = (async () => {
-    const page = await context.newPage();
-    try {
-      await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 20_000 });
-      await page.locator(COMPOSER).waitFor({ state: 'visible', timeout: 20_000 });
-      let modes = [];
-      // Ждём, пока переключатель восстановит сохранённое состояние.
-      for (let attempt = 0; attempt < 100; attempt++) {
-        modes = await selectedAnswerModes(page).catch(() => []);
-        if (modes.some(mode => mode.checked === 'true')) break;
-        await delay(200);
-      }
-      const fast = modes.find(mode => mode.text === FAST_MODE);
-      if (fast?.checked !== 'true') return;
-      await page.getByText(DEEP_MODE, { exact: true }).last().click({ timeout: 4_000 }).catch(() => {});
-      for (let attempt = 0; attempt < 20; attempt++) {
-        modes = await selectedAnswerModes(page).catch(() => []);
-        if (modes.find(mode => mode.text === DEEP_MODE)?.checked === 'true') return;
-        await delay(100);
-      }
-    } catch {
-      // Сброс режима не должен ломать уже полученный ответ.
-    } finally {
-      await page.close().catch(() => {});
-    }
-  })().finally(() => { modeRestore = undefined; });
-  return modeRestore;
+async function restoreAnswerMode(page, previous) {
+  if (page.isClosed()) return;
+  await page.evaluate(({ key, previous }) => {
+    if (previous === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, previous);
+  }, { key: ANSWER_MODE_KEY, previous }).catch(() => {});
 }
 
 async function waitForAttachments(page, attachments) {
@@ -220,12 +194,10 @@ async function attachFiles(page, attachments, directory) {
     await writeFile(path, attachment.data);
     paths.push(path);
   }
-  const mode = attachments.some(file => file.kind === 'image') ? await ensureFastMode(page) : undefined;
   const input = page.locator(ATTACH_INPUT).first();
   await input.waitFor({ state: 'attached', timeout: 10_000 });
   await input.setInputFiles(paths, { timeout: 15_000 });
   await waitForAttachments(page, attachments);
-  return mode;
 }
 
 async function needsLogin(page, guest = false) {
@@ -293,7 +265,7 @@ async function readAnswer(page, previousCount, signal, guest) {
   }
 }
 
-export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false, attachments } = {}) {
+export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false, attachments, mode } = {}) {
   signal.throwIfAborted();
   if (context.pages().some(page => new URL(page.url()).hostname === 'id.sber.ru')) throw loginRequired(guest);
   const needsPage = !chat?.page || chat.page.isClosed();
@@ -303,7 +275,8 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   const stop = page.locator(STOP).first();
   let sent = false;
   let attachmentsDirectory;
-  let switchedMode;
+  let previousMode;
+  let modeChanged = false;
   let cancellation;
   const cancel = () => {
     if (!chat) cancellation ??= page.close().catch(() => {});
@@ -336,9 +309,15 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
     }
     await stop.waitFor({ state: 'hidden', timeout: 12_000 });
 
+    // Изображения гостевой чат принимает только в «Быстром ответе».
+    const answerMode = attachments?.some(file => file.kind === 'image') ? 'giga' : mode;
+    if (answerMode) {
+      previousMode = await applyAnswerMode(page, answerMode);
+      modeChanged = true;
+    }
     if (attachments?.length) {
       attachmentsDirectory = await mkdtemp(join(tmpdir(), 'gigachat-web-'));
-      switchedMode = await attachFiles(page, attachments, attachmentsDirectory);
+      await attachFiles(page, attachments, attachmentsDirectory);
     }
 
     const maxLength = await input.evaluate(element => element.maxLength);
@@ -371,7 +350,7 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   } finally {
     signal.removeEventListener('abort', cancel);
     if (cancellation) await cancellation;
-    if (switchedMode && !signal.aborted) await restoreDefaultMode(context);
+    if (modeChanged && !signal.aborted) await restoreAnswerMode(page, previousMode);
     if (attachmentsDirectory) await rm(attachmentsDirectory, { recursive: true, force: true }).catch(() => {});
     if (chat && sent) chat.url = savedChatURL(page.url()) ?? chat.url;
     if (!chat) await page.close().catch(() => {});
@@ -554,7 +533,8 @@ function reminderFor(clarify, client) {
 }
 
 function makePrompt(body, chat, reminder) {
-  if (body?.model !== MODEL) throw new BridgeError(404, 'Выбери модель gigachat.');
+  const model = MODELS.get(body?.model);
+  if (!model) throw new BridgeError(404, `Выбери модель: ${[...MODELS.keys()].join(', ')}.`);
   if (body.n != null && body.n !== 1) throw new BridgeError(400, 'Мост возвращает один вариант ответа: n=1.');
   if (!Array.isArray(body.messages) || !body.messages.some(message => message?.role === 'user')) {
     throw new BridgeError(400, 'В запросе должно быть сообщение пользователя.');
@@ -572,7 +552,7 @@ function makePrompt(body, chat, reminder) {
   const protocol = toolProtocolFor(body);
   const catalogue = protocol && [...protocol.tools].map(([name, tool]) => [name, fingerprint(tool)]);
   const snapshot = { instructions: instructions.map(block => block.stamp), turns: turns.map(turn => turn.key), tools: catalogue };
-  const requestKey = chat && fingerprint([snapshot.instructions, snapshot.turns, Object.fromEntries(catalogue ?? []), protocol?.required]);
+  const requestKey = chat && fingerprint([snapshot.instructions, snapshot.turns, Object.fromEntries(catalogue ?? []), protocol?.required, model.mode]);
   if (chat?.last && chat.last.requestKey === requestKey) return { cached: chat.last.result };
 
   const updates = instructionChanges(instructions, previous?.instructions);
@@ -607,7 +587,7 @@ function makePrompt(body, chat, reminder) {
       prompt = format([note, ...recent]);
     }
   }
-  return { prompt, protocol, snapshot, requestKey, attachments };
+  return { prompt, protocol, snapshot, requestKey, attachments, mode: model.mode };
 }
 
 function withoutJsonLabel(text) {
@@ -742,7 +722,7 @@ function failedReply(reply) {
 }
 
 async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
-  const { prompt, protocol, snapshot, requestKey, cached, attachments } = makePrompt(body, chat, reminder);
+  const { prompt, protocol, snapshot, requestKey, cached, attachments, mode } = makePrompt(body, chat, reminder);
   if (cached) {
     await save?.();
     return cached;
@@ -761,7 +741,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
   try {
     let reply;
     for (let attempt = 0; ; attempt++) {
-      reply = await ask(prompt, signal, chat, rememberPrompt, attempt === 0 ? attachments : undefined);
+      reply = await ask(prompt, signal, chat, rememberPrompt, attempt === 0 ? attachments : undefined, mode);
       await rememberPrompt();
       if (!failedReply(reply)) break;
       if (attempt === WEB_RETRY_DELAYS.length) {
@@ -776,7 +756,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
       if (!(error instanceof BridgeError)) throw error;
       const correction = `Вызов не распознан. Используй только инструмент из списка и nonce ${protocol.nonce}. Верни один блок: строка \`\`\`json, затем объект JSON с обычными двойными кавычками, затем строка \`\`\`. Сохрани аргументы в точности по задаче.`;
       const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
-      const retryReply = await ask(retryPrompt, signal, chat);
+      const retryReply = await ask(retryPrompt, signal, chat, undefined, undefined, mode);
       if (failedReply(retryReply)) throw new BridgeError(502, 'ГигаЧат не смог сгенерировать ответ. Повтори запрос.');
       result = decode(retryReply);
       if (!result.toolCall) throw error;
@@ -856,8 +836,8 @@ function sendJson(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-function sendCompletion(response, answer, stream, toolCall) {
-  const metadata = { id: `chatcmpl-${randomUUID()}`, created: Math.floor(Date.now() / 1000), model: MODEL };
+function sendCompletion(response, answer, stream, toolCall, model = MODEL) {
+  const metadata = { id: `chatcmpl-${randomUUID()}`, created: Math.floor(Date.now() / 1000), model };
   const message = toolCall
     ? { role: 'assistant', content: null, tool_calls: [toolCall] }
     : { role: 'assistant', content: answer };
@@ -943,12 +923,15 @@ export function createBridge(credential, ask, store, {
       return;
     }
     if (request.method === 'GET' && path === '/v1/models') {
-      sendJson(response, 200, { object: 'list', data: [MODEL_INFO] });
+      sendJson(response, 200, { object: 'list', data: MODEL_INFO });
       return;
     }
-    if (request.method === 'GET' && path === `/v1/models/${MODEL}`) {
-      sendJson(response, 200, MODEL_INFO);
-      return;
+    if (request.method === 'GET' && path.startsWith('/v1/models/')) {
+      const model = MODEL_INFO.find(entry => entry.id === path.slice('/v1/models/'.length));
+      if (model) {
+        sendJson(response, 200, model);
+        return;
+      }
     }
 
     const controller = new AbortController();
@@ -1010,7 +993,7 @@ export function createBridge(credential, ask, store, {
       queue = result.catch(() => {});
       const { answer, toolCall } = await result;
       if (response.destroyed) return;
-      sendCompletion(response, answer, body.stream === true, toolCall);
+      sendCompletion(response, answer, body.stream === true, toolCall, body.model);
     } catch (error) {
       request.resume();
       if (response.destroyed) return;
@@ -1085,9 +1068,9 @@ async function serve(config, profile) {
   const address = `http://${connectHost.includes(':') ? `[${connectHost}]` : connectHost}:${port}`;
   let context;
   let stopping = false;
-  const bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent, attachments) => {
+  const bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent, attachments, mode) => {
     if (!context || stopping) throw new BridgeError(503, 'Chromium сейчас недоступен.');
-    return askGigachat(context, prompt, signal, chat, onSent, { guest, attachments });
+    return askGigachat(context, prompt, signal, chat, onSent, { guest, attachments, mode });
   }, createChatStore(join(state, 'sessions')), {
     ready: () => Boolean(context) && !stopping,
     maxPending,

@@ -17,9 +17,9 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function request(t, messages, captured) {
-  const ask = async (prompt, signal, chat, onSent, attachments) => {
-    captured.push({ prompt, attachments });
+async function request(t, messages, captured, model = 'gigachat') {
+  const ask = async (prompt, signal, chat, onSent, attachments, mode) => {
+    captured.push({ prompt, attachments, mode });
     return 'Готово.';
   };
   const bridge = createBridge('fixture-key', ask, undefined, {});
@@ -27,7 +27,7 @@ async function request(t, messages, captured) {
   const response = await fetch(`${url}/v1/chat/completions`, {
     method: 'POST',
     headers: { Authorization: 'Bearer fixture-key', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: 'gigachat', messages }),
+    body: JSON.stringify({ model, messages }),
     signal: AbortSignal.timeout(3_000),
   });
   return { status: response.status, body: await response.json() };
@@ -119,6 +119,19 @@ test('file_id без file_data отклоняется', async t => {
   assert.equal(result.status, 400);
   assert.match(result.body.error.message, /file_data/);
   assert.equal(captured.length, 0);
+});
+
+test('модели-режимы передают нужный режим ответа', async t => {
+  const slow = [];
+  const slowResult = await request(t, [{ role: 'user', content: 'Подумай.' }], slow, 'gigachat');
+  assert.equal(slowResult.status, 200);
+  assert.equal(slow[0].mode, 'reasoning');
+
+  const fast = [];
+  const fastResult = await request(t, [{ role: 'user', content: 'Быстро.' }], fast, 'gigachat-fast');
+  assert.equal(fastResult.status, 200);
+  assert.equal(fast[0].mode, 'giga');
+  assert.equal(fastResult.body.model, 'gigachat-fast');
 });
 
 test('статусы «думает» распознаются, обычный ответ — нет', () => {

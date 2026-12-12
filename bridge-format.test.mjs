@@ -290,9 +290,14 @@ test('serves model discovery and Chat Completions SSE to a Bearer-authenticated 
   assert.match(unauthorized.headers.get('WWW-Authenticate'), /^Bearer/);
   const inventory = await (await fetch(`${url}/v1/models`, { headers })).json();
   const model = await (await fetch(`${url}/v1/models/gigachat`, { headers })).json();
-  assert.deepEqual(inventory.data, [model]);
+  assert.deepEqual(inventory.data.map(entry => entry.id), ['gigachat', 'gigachat-fast']);
+  assert.deepEqual(inventory.data[0], model);
   assert.equal(model.id, 'gigachat');
   assert.equal(typeof model.created, 'number');
+  const fast = await (await fetch(`${url}/v1/models/gigachat-fast`, { headers })).json();
+  assert.equal(fast.id, 'gigachat-fast');
+  assert.equal((await fetch(`${url}/v1/models/unknown`, { headers })).status, 404);
+  assert.equal((await post({ model: 'unknown', messages: [{ role: 'user', content: 'Привет' }] })).status, 404);
   assert.equal((await post({ ...body, n: 2 })).status, 400);
   const stream = await post(body);
   assert.equal(stream.status, 200);
