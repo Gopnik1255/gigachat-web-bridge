@@ -1,8 +1,9 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join, normalize } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, join, normalize } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { chromium } from 'playwright';
@@ -28,6 +29,21 @@ const STOP = 'form :is(button[aria-label^="Остановить"], [data-testid=
 const ASSISTANT = '[data-testid="gigachatResponseMessage"], [data-message-id][class*="sc-91ee29ac-7"]';
 const ANSWER = '[data-message-copy-content]';
 const COPY = 'button[aria-label="Скопировать ответ"]';
+const ATTACH_INPUT = 'input[type=file][accept*="application/pdf"]';
+const ATTACH_TOAST = '[class*="NotifyToast"]';
+const THINKING = '[class*="ReplyStatusLine"]:visible';
+const FAST_MODE = 'Быстрый ответ';
+const DEEP_MODE = 'Продуманный ответ';
+const ATTACHMENT_LIMIT = 12;
+const ATTACHMENT_TIMEOUT_MS = 20_000;
+const THINKING_TEXT = /Думаю над ответом|Вникаю в суть|Ищу информацию|Анализирую|Генерирую|Составляю ответ|Выполняю/i;
+const EXTENSIONS = new Map([
+  ['application/pdf', '.pdf'],
+  ['image/png', '.png'], ['image/jpeg', '.jpg'], ['image/webp', '.webp'],
+  ['image/gif', '.gif'], ['image/bmp', '.bmp'], ['image/avif', '.avif'],
+  ['text/plain', '.txt'], ['text/markdown', '.md'], ['text/csv', '.csv'],
+  ['application/json', '.json'],
+]);
 const ROLES = new Map([
   ['system', 'Инструкции'], ['developer', 'Инструкции'],
   ['user', 'Пользователь'], ['assistant', 'Ассистент'],
@@ -52,6 +68,152 @@ function loginRequired(guest) {
   return new BridgeError(403, 'Войди в ГигаЧат в Chromium. На сервере используй npm run login с тем же профилем.');
 }
 
+function extensionFor(mime) {
+  return EXTENSIONS.get(String(mime || '').toLowerCase()) ?? '';
+}
+
+function attachmentName(name, mime, fallback) {
+  const raw = typeof name === 'string' ? basename(name.trim()).replace(/[^\p{L}\p{N}._ -]+/gu, '_').slice(0, 80) : '';
+  const cleaned = raw && raw !== '.' && raw !== '..' ? raw : fallback;
+  const extension = extensionFor(mime);
+  return extension && !/\.[^.]{1,8}$/.test(cleaned) ? `${cleaned}${extension}` : cleaned;
+}
+
+function dataAttachment(url, name, fallback) {
+  if (typeof url !== 'string' || !url.startsWith('data:')) {
+    throw new BridgeError(400, 'Вложения нужно передавать как data: URL в base64 (image_url или file_data).');
+  }
+  const comma = url.indexOf(',');
+  if (comma === -1) throw new BridgeError(400, 'Некорректный data: URL вложения.');
+  const meta = url.slice(5, comma).split(';');
+  const mime = (meta.shift() || 'application/octet-stream').toLowerCase();
+  if (!meta.some(part => part.trim().toLowerCase() === 'base64')) {
+    throw new BridgeError(400, 'Вложения должны быть закодированы в base64.');
+  }
+  const data = Buffer.from(url.slice(comma + 1), 'base64');
+  if (!data.length) throw new BridgeError(400, 'Пустое вложение.');
+  return { mime, data, name: attachmentName(name, mime, fallback) };
+}
+
+function messageContent(content, role) {
+  if (typeof content === 'string') return { text: content, files: [] };
+  if (!Array.isArray(content)) {
+    throw new BridgeError(400, 'Браузерный мост принимает текст, изображения и файлы.');
+  }
+  const texts = [];
+  const files = [];
+  for (const part of content) {
+    if (part?.type === 'text' && typeof part.text === 'string') {
+      texts.push(part.text);
+      continue;
+    }
+    if (role !== 'user') throw new BridgeError(400, 'Вложения допустимы только в сообщении пользователя.');
+    if (part?.type === 'image_url') {
+      const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+      files.push({ kind: 'image', ...dataAttachment(url, undefined, 'image') });
+      continue;
+    }
+    if (part?.type === 'file' && part.file && typeof part.file === 'object') {
+      if (typeof part.file.file_data !== 'string') {
+        throw new BridgeError(400, 'Передай файл как file_data (data: URL в base64). file_id не поддерживается.');
+      }
+      files.push({ kind: 'file', ...dataAttachment(part.file.file_data, part.file.filename, 'document') });
+      continue;
+    }
+    throw new BridgeError(400, 'Мост принимает текст, изображения (image_url) и файлы (file_data).');
+  }
+  if (files.length > ATTACHMENT_LIMIT) {
+    throw new BridgeError(400, `За одно сообщение можно отправить до ${ATTACHMENT_LIMIT} вложений.`);
+  }
+  return { text: texts.join('\n'), files };
+}
+
+export function looksLikeThinking(text) {
+  return typeof text === 'string' && THINKING_TEXT.test(text);
+}
+
+async function ensureFastMode(page) {
+  const fast = page.locator('button[role=radio]').filter({ hasText: FAST_MODE }).first();
+  if (await fast.count() === 0) {
+    throw new BridgeError(422, 'Не нашёл переключатель режима ответа: изображения принимает режим «Быстрый ответ».');
+  }
+  if (await fast.getAttribute('aria-checked') === 'true') return false;
+  await page.getByText(FAST_MODE, { exact: true }).last().click({ timeout: 5_000 }).catch(() => {
+    throw new BridgeError(422, 'Не удалось включить режим «Быстрый ответ» для отправки изображения.');
+  });
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (await fast.getAttribute('aria-checked') === 'true') return true;
+    await delay(100);
+  }
+  throw new BridgeError(422, 'Режим «Быстрый ответ» не включился, изображение не отправлено.');
+}
+
+let modeRestore;
+
+// Режим ответа сохраняется в профиле браузера. После картинки возвращаем
+// «Продуманный ответ», чтобы следующие чаты не теряли глубокую модель.
+async function restoreDefaultMode(context) {
+  if (modeRestore) return modeRestore;
+  modeRestore = (async () => {
+    const page = await context.newPage();
+    try {
+      await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+      await page.locator(COMPOSER).waitFor({ state: 'visible', timeout: 20_000 });
+      const fast = page.locator('button[role=radio]').filter({ hasText: FAST_MODE }).first();
+      if (await fast.count() === 0 || await fast.getAttribute('aria-checked') !== 'true') return;
+      await page.getByText(DEEP_MODE, { exact: true }).last().click({ timeout: 4_000 }).catch(() => {});
+      const deep = page.locator('button[role=radio]').filter({ hasText: DEEP_MODE }).first();
+      for (let attempt = 0; attempt < 20; attempt++) {
+        if (await deep.getAttribute('aria-checked').catch(() => 'false') === 'true') return;
+        await delay(100);
+      }
+    } catch {
+      // Сброс режима не должен ломать уже полученный ответ.
+    } finally {
+      await page.close().catch(() => {});
+    }
+  })().finally(() => { modeRestore = undefined; });
+  return modeRestore;
+}
+
+async function waitForAttachments(page, attachments) {
+  const names = attachments.filter(file => file.kind !== 'image')
+    .map(file => file.name.toLowerCase().slice(0, 16));
+  const images = attachments.filter(file => file.kind === 'image').length;
+  const toast = page.locator(ATTACH_TOAST);
+  const deadline = Date.now() + ATTACHMENT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const failure = await toast.evaluateAll(elements => elements
+      .map(element => (element.textContent || '').trim())
+      .find(Boolean)).catch(() => undefined);
+    if (failure) throw new BridgeError(422, `ГигаЧат не принял вложение: ${failure}`);
+    const ready = await page.evaluate(({ names, images }) => {
+      const form = document.querySelector('form');
+      if (!form) return false;
+      const text = (form.innerText || '').toLowerCase();
+      return names.every(name => text.includes(name)) && form.querySelectorAll('img').length >= images;
+    }, { names, images }).catch(() => false);
+    if (ready) return;
+    await delay(250);
+  }
+  throw new BridgeError(422, 'ГигаЧат не показал вложение в поле сообщения. Проверь формат и размер файла.');
+}
+
+async function attachFiles(page, attachments, directory) {
+  const paths = [];
+  for (const [index, attachment] of attachments.entries()) {
+    const path = join(directory, `${index}-${attachment.name}`);
+    await writeFile(path, attachment.data);
+    paths.push(path);
+  }
+  const switched = attachments.some(file => file.kind === 'image') && await ensureFastMode(page);
+  const input = page.locator(ATTACH_INPUT).first();
+  await input.waitFor({ state: 'attached', timeout: 10_000 });
+  await input.setInputFiles(paths, { timeout: 15_000 });
+  await waitForAttachments(page, attachments);
+  return switched;
+}
+
 async function needsLogin(page, guest = false) {
   const url = new URL(page.url());
   if (url.hostname === 'id.sber.ru') return true;
@@ -69,6 +231,7 @@ async function readAnswer(page, previousCount, signal, guest) {
   const messages = page.locator(ASSISTANT);
   const message = messages.last();
   const stop = page.locator(STOP).first();
+  const status = page.locator(THINKING).first();
   let previous = '';
   let lastActivity = Date.now();
   let wasGenerating = false;
@@ -77,13 +240,20 @@ async function readAnswer(page, previousCount, signal, guest) {
     signal.throwIfAborted();
     if (await needsLogin(page, guest)) throw loginRequired(guest);
 
-    const generating = await stop.isVisible();
-    wasGenerating ||= generating;
+    const streaming = await stop.isVisible();
     const parts = await messages.count() > previousCount
       ? await message.locator(ANSWER).evaluateAll(elements =>
         elements.map(element => ({ html: element.innerHTML, plain: element.textContent })))
       : [];
     const html = parts.map(part => part.html).join('\n\n');
+    // Пока ГигаЧат «думает» или ищет информацию, ответа в DOM ещё нет.
+    // Считаем это генерацией, чтобы не срабатывал таймаут «нет ответа».
+    const thinking = !streaming && !html && (
+      await status.isVisible().catch(() => false)
+      || await message.evaluate(element => looksLikeThinking(element.textContent)).catch(() => false)
+    );
+    const generating = streaming || thinking;
+    wasGenerating ||= generating;
     const now = Date.now();
     if (generating || html !== previous) lastActivity = now;
     previous = html;
@@ -109,7 +279,7 @@ async function readAnswer(page, previousCount, signal, guest) {
   }
 }
 
-export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false } = {}) {
+export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false, attachments } = {}) {
   signal.throwIfAborted();
   if (context.pages().some(page => new URL(page.url()).hostname === 'id.sber.ru')) throw loginRequired(guest);
   const needsPage = !chat?.page || chat.page.isClosed();
@@ -118,6 +288,8 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   if (chat) chat.page = page;
   const stop = page.locator(STOP).first();
   let sent = false;
+  let attachmentsDirectory;
+  let switchedMode = false;
   let cancellation;
   const cancel = () => {
     if (!chat) cancellation ??= page.close().catch(() => {});
@@ -150,6 +322,11 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
     }
     await stop.waitFor({ state: 'hidden', timeout: 12_000 });
 
+    if (attachments?.length) {
+      attachmentsDirectory = await mkdtemp(join(tmpdir(), 'gigachat-web-'));
+      switchedMode = await attachFiles(page, attachments, attachmentsDirectory);
+    }
+
     const maxLength = await input.evaluate(element => element.maxLength);
     if (maxLength >= 0 && prompt.length > maxLength) {
       throw new BridgeError(413, `Веб-чат принимает до ${maxLength} символов за сообщение. Сократи запрос или начни новый сеанс.`);
@@ -180,6 +357,8 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   } finally {
     signal.removeEventListener('abort', cancel);
     if (cancellation) await cancellation;
+    if (switchedMode && !signal.aborted) await restoreDefaultMode(context);
+    if (attachmentsDirectory) await rm(attachmentsDirectory, { recursive: true, force: true }).catch(() => {});
     if (chat && sent) chat.url = savedChatURL(page.url()) ?? chat.url;
     if (!chat) await page.close().catch(() => {});
   }
@@ -242,17 +421,22 @@ function turnFrom(message) {
   const role = ROLES.get(message?.role);
   if (!role) throw new BridgeError(400, 'Неизвестная роль сообщения.');
   const calls = message.role === 'assistant' && Array.isArray(message.tool_calls) ? message.tool_calls : [];
-  const content = messageText(message.content ?? (calls.length ? '' : undefined)).replace(/\r\n?/g, '\n');
+  const { text: content, files } = messageContent(message.content ?? (calls.length ? '' : undefined), message.role);
+  const text = content.replace(/\r\n?/g, '\n');
   const label = message.role === 'tool' && message.tool_call_id ? `${role} (${message.tool_call_id})` : role;
-  const text = calls.length ? `${content}\n${HISTORY_CALL_LABEL} ${JSON.stringify(calls)}` : content;
+  const body = calls.length ? `${text}\n${HISTORY_CALL_LABEL} ${JSON.stringify(calls)}` : text;
   const callKeys = calls.map(call => [call?.id, call?.function?.name, parseJson(call?.function?.arguments) ?? call?.function?.arguments]);
+  const fileKeys = files.map(file => [file.kind, file.name, file.mime,
+    createHash('sha256').update(file.data).digest('hex')]);
   return {
     role: message.role,
-    text,
-    display: `${label}:\n${text}`,
-    key: fingerprint([message.role, label, message.role === 'assistant' ? content.trim() : content, callKeys]),
+    text: body,
+    display: `${label}:\n${body}`,
+    files,
+    key: fingerprint([message.role, label, message.role === 'assistant' ? content.trim() : content, callKeys, fileKeys]),
   };
 }
+
 
 function instructionBlock(text) {
   const paragraphs = text.split('\n\n');
@@ -368,7 +552,7 @@ function makePrompt(body, chat, reminder) {
     if (turn.role === 'system' || turn.role === 'developer') instructions.push(instructionBlock(turn.text.trim()));
     else turns.push(turn);
   }
-  if (turns.length === 1 && !turns[0].text.trim()) throw new BridgeError(400, 'Пустое сообщение.');
+  if (turns.length === 1 && !turns[0].text.trim() && turns[0].files.length === 0) throw new BridgeError(400, 'Пустое сообщение.');
 
   const previous = chat?.snapshot;
   const protocol = toolProtocolFor(body);
@@ -381,6 +565,7 @@ function makePrompt(body, chat, reminder) {
   const tools = toolInstructions(protocol, catalogue, previous?.tools);
   const added = newTurns(turns, previous?.turns);
   const latest = turns.findLast(turn => turn.role === 'user' || turn.role === 'tool');
+  const attachments = latest?.role === 'user' && added.includes(latest) ? latest.files : [];
   let task = '';
   if (latest.role === 'tool') task = 'Продолжи задачу с учётом результата инструмента. Не повторяй уже выполненное действие.';
   else if (added.length === 0) task = 'Ответь ещё раз на последнюю реплику пользователя.';
@@ -388,6 +573,9 @@ function makePrompt(body, chat, reminder) {
   const format = dialogue => withReminder([...updates, ...dialogue, task, ...tools].filter(Boolean).join('\n\n'), reminder);
   const dialogue = added.length === 1 && added[0].role === 'user' && updates.length === 0
     ? [added[0].text] : added.map(turn => turn.display);
+  if (attachments.length && dialogue.every(text => !text.trim())) {
+    dialogue.push('Посмотри вложение и ответь по его содержимому.');
+  }
   let prompt = format(dialogue);
 
   // On first use of an existing OpenCode session, copy only as much old history as the web composer accepts.
@@ -405,7 +593,7 @@ function makePrompt(body, chat, reminder) {
       prompt = format([note, ...recent]);
     }
   }
-  return { prompt, protocol, snapshot, requestKey };
+  return { prompt, protocol, snapshot, requestKey, attachments };
 }
 
 function withoutJsonLabel(text) {
@@ -540,7 +728,7 @@ function failedReply(reply) {
 }
 
 async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
-  const { prompt, protocol, snapshot, requestKey, cached } = makePrompt(body, chat, reminder);
+  const { prompt, protocol, snapshot, requestKey, cached, attachments } = makePrompt(body, chat, reminder);
   if (cached) {
     await save?.();
     return cached;
@@ -559,7 +747,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
   try {
     let reply;
     for (let attempt = 0; ; attempt++) {
-      reply = await ask(prompt, signal, chat, rememberPrompt);
+      reply = await ask(prompt, signal, chat, rememberPrompt, attempt === 0 ? attachments : undefined);
       await rememberPrompt();
       if (!failedReply(reply)) break;
       if (attempt === WEB_RETRY_DELAYS.length) {
@@ -883,9 +1071,9 @@ async function serve(config, profile) {
   const address = `http://${connectHost.includes(':') ? `[${connectHost}]` : connectHost}:${port}`;
   let context;
   let stopping = false;
-  const bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent) => {
+  const bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent, attachments) => {
     if (!context || stopping) throw new BridgeError(503, 'Chromium сейчас недоступен.');
-    return askGigachat(context, prompt, signal, chat, onSent, { guest });
+    return askGigachat(context, prompt, signal, chat, onSent, { guest, attachments });
   }, createChatStore(join(state, 'sessions')), {
     ready: () => Boolean(context) && !stopping,
     maxPending,
