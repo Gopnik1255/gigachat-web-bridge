@@ -94,6 +94,24 @@ async function pageText(page) {
   return page.evaluate(() => document.body?.innerText?.replace(/\s+/g, ' ') ?? '').catch(() => '');
 }
 
+// Длинный текст вставляем в поле одним присваиванием значения: React получает
+// одно событие input вместо посимвольного ввода, и запрос уходит заметно быстрее.
+async function fillComposer(page, input, prompt) {
+  const filled = await page.evaluate(({ selector, text }) => {
+    const element = document.querySelector(selector);
+    if (!(element instanceof HTMLTextAreaElement)) return false;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (!setter) return false;
+    setter.call(element, text);
+    element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    element.focus();
+    element.setSelectionRange(text.length, text.length);
+    return element.value === text;
+  }, { selector: COMPOSER, text: prompt }).catch(() => false);
+  if (filled && await input.inputValue().catch(() => '') === prompt) return;
+  await input.fill(prompt, { timeout: 8_000 });
+}
+
 function extensionFor(mime) {
   return EXTENSIONS.get(String(mime || '').toLowerCase()) ?? '';
 }
@@ -373,7 +391,7 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
     if (maxLength >= 0 && prompt.length > maxLength) {
       throw new BridgeError(413, `Веб-чат принимает до ${maxLength} символов за сообщение. Сократи запрос или начни новый сеанс.`);
     }
-    await input.fill(prompt, { timeout: 8_000 });
+    await fillComposer(page, input, prompt);
     if (await input.inputValue() !== prompt) {
       throw new BridgeError(413, 'Веб-чат не принял сообщение целиком. Сократи запрос или начни новый сеанс.');
     }
