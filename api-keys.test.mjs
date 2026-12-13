@@ -76,7 +76,7 @@ test('console keys apply to the running API, isolate chats, and stay revoked aft
   const reopened = await openApiKeys(directory, {});
   try {
     assert.equal(reopened.authenticate([legacy, rotated.key]), undefined);
-    assert.deepEqual(reopened.authenticate([second.key]), { namespace: second.id });
+    assert.deepEqual(reopened.authenticate([second.key]), { namespace: second.id, id: second.id });
   } finally {
     reopened.close();
   }
@@ -104,10 +104,45 @@ test('an externally configured secret still replaces the default and coexists wi
   const keys = await openApiKeys(directory, { GIGACHAT_API_KEY_FILE: file });
   try {
     assert.equal(keys.authenticate([legacy]), undefined);
-    assert.deepEqual(keys.authenticate([external]), {});
-    assert.deepEqual(keys.authenticate([managed.key]), { namespace: managed.id });
+    assert.deepEqual(keys.authenticate([external]), { id: null });
+    assert.deepEqual(keys.authenticate([managed.key]), { namespace: managed.id, id: managed.id });
     assert.equal(keys.list().find(row => row.id === 'default').status, 'inactive');
   } finally {
     keys.close();
   }
+});
+
+test('daily quotas and expiry time gate keys and usage is counted', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'gigachat-api-quota-'));
+  const keys = await openApiKeys(directory, {});
+  const limited = keys.create('Лимит', { dailyLimit: 1 });
+  const expired = keys.create('Просрочен', { expiresAt: new Date(Date.now() - 60_000).toISOString() });
+  const server = createBridge(keys.authenticate, async () => 'Ответ', undefined, {
+    recordUsage: id => keys.recordUsage(id),
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    keys.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${server.address().port}/v1/chat/completions`;
+  const complete = key => fetch(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gigachat', messages: [{ role: 'user', content: 'Тест' }] }),
+  });
+
+  const first = await complete(limited.key);
+  assert.equal(first.status, 200);
+  assert.ok((await first.json()).usage.total_tokens > 0);
+  const second = await complete(limited.key);
+  assert.equal(second.status, 429);
+  assert.ok(Number(second.headers.get('retry-after')) > 0);
+  assert.equal(keys.list().find(row => row.id === limited.id).status, 'limited');
+
+  const denied = await complete(expired.key);
+  assert.equal(denied.status, 403);
+  assert.equal(keys.list().find(row => row.id === expired.id).status, 'expired');
 });

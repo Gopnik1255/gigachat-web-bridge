@@ -56,6 +56,9 @@ export function loadServerConfig(env = process.env) {
     sandbox: flag(env, 'GIGACHAT_CHROMIUM_SANDBOX', false),
     chromiumPath: chromiumPath || undefined,
     clarify,
+    warm: flag(env, 'GIGACHAT_WARM_PAGE', true),
+    watchdogMs: integer(env, 'GIGACHAT_WATCHDOG_SECONDS', 600, 0, 86_400) * 1_000,
+    canarySeconds: integer(env, 'GIGACHAT_CANARY_SECONDS', 0, 0, 86_400),
     maxPending: integer(env, 'GIGACHAT_MAX_PENDING', 2, 1, 32),
     timeoutMs: integer(env, 'GIGACHAT_TIMEOUT_MS', 300_000, 1_000, 3_600_000),
   };

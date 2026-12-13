@@ -47,3 +47,16 @@ test('headless выключается при наличии дисплея', () 
   assert.equal(loadServerConfig({ ...base, DISPLAY: ':0', GIGACHAT_HEADLESS: '1' }).headless, true);
   assert.throws(() => loadServerConfig({ ...base, GIGACHAT_HEADLESS: 'иногда' }), /GIGACHAT_HEADLESS/);
 });
+
+test('тёплая страница, watchdog и канарейка настраиваются переменными', () => {
+  const config = loadServerConfig({ ...base });
+  assert.equal(config.warm, true);
+  assert.equal(config.watchdogMs, 600_000);
+  assert.equal(config.canarySeconds, 0);
+  assert.equal(loadServerConfig({ ...base, GIGACHAT_WARM_PAGE: '0' }).warm, false);
+  assert.equal(loadServerConfig({ ...base, GIGACHAT_WATCHDOG_SECONDS: '0' }).watchdogMs, 0);
+  assert.equal(loadServerConfig({ ...base, GIGACHAT_WATCHDOG_SECONDS: '90' }).watchdogMs, 90_000);
+  assert.equal(loadServerConfig({ ...base, GIGACHAT_CANARY_SECONDS: '300' }).canarySeconds, 300);
+  assert.throws(() => loadServerConfig({ ...base, GIGACHAT_WATCHDOG_SECONDS: '-1' }), /GIGACHAT_WATCHDOG_SECONDS/);
+  assert.throws(() => loadServerConfig({ ...base, GIGACHAT_CANARY_SECONDS: 'часто' }), /GIGACHAT_CANARY_SECONDS/);
+});

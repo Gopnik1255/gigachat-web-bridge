@@ -30,6 +30,11 @@ const CLARIFY_REMINDER = 'Если у задачи есть несколько �
 const ANSWER_IDLE_MS = 150_000;
 const NO_ANSWER_MS = 60_000;
 const WEB_RETRY_DELAYS = [500, 1_000];
+const BACKOFF_DELAYS_MS = [1_000, 2_000, 4_000];
+const CACHE_TTL_MS = 60_000;
+const CACHE_LIMIT = 50;
+const SITE_DOWN_TEXT = /Не удалось загрузить|Проверьте подключение|не удалось подключиться|Что-то пошло не так|Сервис временно недоступен/i;
+const GUEST_LIMIT_TEXT = /(?:достигнут|исчерпан|закончился)[^.]{0,40}лимит|лимит[^.]{0,40}(?:сообщений|запросов)|Попробуйте (?:позже|завтра)/i;
 const COMPOSER = '#chat-input-textarea';
 const SEND = 'form button[aria-label="Отправить"]';
 const STOP = 'form :is(button[aria-label^="Остановить"], [data-testid="cancelBtn"]):visible';
@@ -61,9 +66,10 @@ const markdown = new TurndownService({ codeBlockStyle: 'fenced', headingStyle: '
 markdown.remove(['button', 'script', 'style', 'svg']);
 
 class BridgeError extends Error {
-  constructor(status, message) {
+  constructor(status, message, retryAfter) {
     super(message);
     this.status = status;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -74,6 +80,18 @@ function loginRequired(guest) {
     return new BridgeError(403, 'Гостевой чат ГигаЧата недоступен: возможно, закончился лимит или сайт требует вход. Повтори позже или войди через npm run login и запусти мост с GIGACHAT_GUEST=0.');
   }
   return new BridgeError(403, 'Войди в ГигаЧат в Chromium. На сервере используй npm run login с тем же профилем.');
+}
+
+function guestLimit() {
+  return new BridgeError(429, 'Гостевой лимит ГигаЧата исчерпан. Повтори позже или подключи аккаунт через npm run login.', 3_600);
+}
+
+function estimateTokens(text) {
+  return Math.max(1, Math.ceil(String(text ?? '').length / 4));
+}
+
+async function pageText(page) {
+  return page.evaluate(() => document.body?.innerText?.replace(/\s+/g, ' ') ?? '').catch(() => '');
 }
 
 function extensionFor(mime) {
@@ -256,21 +274,28 @@ async function readAnswer(page, previousCount, signal, guest) {
       const state = await page.evaluate(() => ({
         url: location.href,
         composer: document.querySelector('#chat-input-textarea')?.value?.length ?? -1,
-        text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 200),
+        text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 400),
       })).catch(() => ({}));
       console.error('Нет ответа в чате:', JSON.stringify(state));
+      if (guest && GUEST_LIMIT_TEXT.test(state.text ?? '')) throw guestLimit();
       throw new ChatUnavailable();
     }
     await delay(250, undefined, { signal });
   }
 }
 
-export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false, attachments, mode } = {}) {
+export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false, attachments, mode, takePage } = {}) {
   signal.throwIfAborted();
   if (context.pages().some(page => new URL(page.url()).hostname === 'id.sber.ru')) throw loginRequired(guest);
   const needsPage = !chat?.page || chat.page.isClosed();
   if (needsPage && chat?.snapshot && !chat.url) throw new ChatUnavailable();
-  const page = needsPage ? await context.newPage() : chat.page;
+  let reusedWarm = false;
+  let page = chat?.page;
+  if (needsPage) {
+    page = await takePage?.().catch(() => undefined);
+    reusedWarm = Boolean(page);
+    page ??= await context.newPage();
+  }
   if (chat) chat.page = page;
   const stop = page.locator(STOP).first();
   let sent = false;
@@ -286,21 +311,45 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   try {
     signal.throwIfAborted();
     const reopening = Boolean(chat?.url && savedChatURL(page.url()) !== chat.url);
-    if (needsPage || reopening || page.url() === 'about:blank') {
-      const navigation = await page.goto(chat?.url ?? HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    const target = chat?.url ?? HOME_URL.href;
+    if ((needsPage || reopening || page.url() === 'about:blank') && !(reusedWarm && page.url() === target)) {
+      let navigation;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          navigation = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+          break;
+        } catch (error) {
+          const text = await pageText(page);
+          if (guest && GUEST_LIMIT_TEXT.test(text)) throw guestLimit();
+          if (attempt >= BACKOFF_DELAYS_MS.length) throw new ChatUnavailable();
+          await delay(BACKOFF_DELAYS_MS[attempt], undefined, { signal });
+        }
+      }
+      if (guest && GUEST_LIMIT_TEXT.test(await pageText(page))) throw guestLimit();
       if (reopening && [404, 410].includes(navigation?.status())) throw new ChatUnavailable();
     }
     if (guest && new URL(page.url()).pathname === '/oidc-result') {
       await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     }
     const input = page.locator(COMPOSER);
-    try {
-      await input.waitFor({ state: 'visible', timeout: guest ? 30_000 : 12_000 });
-    } catch (error) {
-      if (error.name !== 'TimeoutError') throw error;
-      if (await needsLogin(page, guest)) throw loginRequired(guest);
-      if (guest) throw new BridgeError(422, 'Гостевой ГигаЧат не показал поле ввода. Возможно, сайт временно недоступен или требует вход.');
-      throw new BridgeError(422, 'Не нашёл поле ввода ГигаЧата. Проверь, что сайт открылся в Chromium.');
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await input.waitFor({ state: 'visible', timeout: guest ? 30_000 : 12_000 });
+        break;
+      } catch (error) {
+        if (error.name !== 'TimeoutError') throw error;
+        const text = await pageText(page);
+        if (guest && GUEST_LIMIT_TEXT.test(text)) throw guestLimit();
+        if (attempt < BACKOFF_DELAYS_MS.length) {
+          await delay(BACKOFF_DELAYS_MS[attempt], undefined, { signal });
+          await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+          continue;
+        }
+        if (await needsLogin(page, guest)) throw loginRequired(guest);
+        if (SITE_DOWN_TEXT.test(text)) throw new ChatUnavailable();
+        if (guest) throw new BridgeError(503, 'Гостевой ГигаЧат не показал поле ввода. Сайт временно недоступен — повтори запрос.');
+        throw new BridgeError(503, 'Не нашёл поле ввода ГигаЧата. Проверь, что сайт открылся в Chromium.');
+      }
     }
     if (await needsLogin(page, guest)) throw loginRequired(guest);
     if (reopening && savedChatURL(page.url()) !== chat.url) throw new ChatUnavailable();
@@ -346,7 +395,9 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
     if (chat) chat.url = savedChatURL(page.url()) ?? chat.url;
     await onSent?.();
     if (signal.aborted) cancel();
-    return await readAnswer(page, previousCount, signal, guest);
+    const answer = await readAnswer(page, previousCount, signal, guest);
+    const forcedFast = Boolean(answerMode && answerMode !== mode);
+    return { ...answer, mode: answerMode, forcedFast };
   } finally {
     signal.removeEventListener('abort', cancel);
     if (cancellation) await cancellation;
@@ -564,6 +615,14 @@ function makePrompt(body, chat, reminder) {
   if (latest.role === 'tool') task = 'Продолжи задачу с учётом результата инструмента. Не повторяй уже выполненное действие.';
   else if (added.length === 0) task = 'Ответь ещё раз на последнюю реплику пользователя.';
   else if (added.length > 1) task = 'Ответь на последнюю реплику пользователя.';
+  if (Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0) {
+    const words = Math.max(1, Math.round(body.max_tokens / 1.3));
+    task += ` Держи ответ в пределах примерно ${words} слов (мягкий лимит ${body.max_tokens} токенов).`;
+  }
+  if (typeof body.temperature === 'number' && Number.isFinite(body.temperature)) {
+    if (body.temperature < 0.4) task += ' Отвечай кратко и по существу, без лишних деталей.';
+    else if (body.temperature > 0.75) task += ' Отвечай подробно и развёрнуто: с примерами и пояснениями.';
+  }
   const format = dialogue => withReminder([...updates, ...dialogue, task, ...tools].filter(Boolean).join('\n\n'), reminder);
   const dialogue = added.length === 1 && added[0].role === 'user' && updates.length === 0
     ? [added[0].text] : added.map(turn => turn.display);
@@ -735,8 +794,9 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
     }
   };
   const decode = reply => {
-    const { text, plain } = typeof reply === 'string' ? { text: reply } : reply;
-    return { answer: text, toolCall: parseToolCall(text, protocol, plain) };
+    const source = typeof reply === 'string' ? { text: reply } : reply ?? {};
+    const { text, plain, mode: usedMode, forcedFast } = source;
+    return { answer: text, toolCall: parseToolCall(text, protocol, plain), mode: usedMode, forcedFast };
   };
   try {
     let reply;
@@ -763,8 +823,12 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
     }
     if (result.toolCall) {
       const repeated = repeatedToolResult(body.messages, result.toolCall);
-      result = repeated ? { answer: repeated } : { toolCall: result.toolCall };
+      if (repeated) result = { ...result, answer: repeated, toolCall: undefined };
     }
+    const completion = result.toolCall ? JSON.stringify(result.toolCall) : result.answer ?? '';
+    const promptTokens = estimateTokens(prompt);
+    const completionTokens = estimateTokens(completion);
+    result.usage = { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens };
     if (chat) {
       const message = result.toolCall
         ? { role: 'assistant', content: null, tool_calls: [result.toolCall] }
@@ -836,7 +900,7 @@ function sendJson(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-function sendCompletion(response, answer, stream, toolCall, model = MODEL) {
+function sendCompletion(response, answer, stream, toolCall, model = MODEL, usage) {
   const metadata = { id: `chatcmpl-${randomUUID()}`, created: Math.floor(Date.now() / 1000), model };
   const message = toolCall
     ? { role: 'assistant', content: null, tool_calls: [toolCall] }
@@ -844,17 +908,23 @@ function sendCompletion(response, answer, stream, toolCall, model = MODEL) {
   const finish = toolCall ? 'tool_calls' : 'stop';
   if (!stream) {
     const choice = { index: 0, message, finish_reason: finish };
-    sendJson(response, 200, { ...metadata, object: 'chat.completion', choices: [choice] });
+    sendJson(response, 200, { ...metadata, object: 'chat.completion', choices: [choice], ...(usage ? { usage } : {}) });
     return;
   }
   response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
-  const chunk = (delta, finishReason) => ({
-    ...metadata, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: finishReason }],
+  const chunk = (delta, finishReason, extra = {}) => ({
+    ...extra, ...metadata, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: finishReason }],
   });
   const events = toolCall
-    ? [chunk({ role: 'assistant', tool_calls: [{ index: 0, ...toolCall }] }, null), chunk({}, finish)]
-    : [chunk(message, null), chunk({}, finish)];
+    ? [chunk({ role: 'assistant', tool_calls: [{ index: 0, ...toolCall }] }, null), chunk({}, finish, usage ? { usage } : {})]
+    : [chunk(message, null), chunk({}, finish, usage ? { usage } : {})];
   response.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
+}
+
+function setModeHeaders(response, value, model) {
+  const mode = value?.mode ?? (model === 'gigachat-fast' ? 'giga' : 'reasoning');
+  response.setHeader('X-GigaChat-Mode', mode === 'giga' ? 'fast' : 'pro');
+  if (value?.forcedFast) response.setHeader('X-GigaChat-Image-Mode', 'fast');
 }
 
 async function useChatStore(operation) {
@@ -868,10 +938,15 @@ async function useChatStore(operation) {
 
 export function createBridge(credential, ask, store, {
   ready = () => true,
+  healthProbe,
+  healthInfo,
   maxPending = 2,
   timeoutMs = 300_000,
   maxOpenChats = Infinity,
   clarify = 'auto',
+  recordUsage,
+  cacheMs = CACHE_TTL_MS,
+  cacheLimit = CACHE_LIMIT,
 } = {}) {
   const expected = typeof credential === 'string' ? Buffer.from(credential) : undefined;
   const authenticate = typeof credential === 'function' ? credential : candidates => {
@@ -882,7 +957,23 @@ export function createBridge(credential, ask, store, {
   };
   const pending = new Set();
   const chats = new Map();
+  const cache = new Map();
+  const inFlight = new Map();
   let queue = Promise.resolve();
+
+  const cached = key => {
+    const hit = cache.get(key);
+    if (!hit) return undefined;
+    if (hit.expires > Date.now()) return hit.value;
+    cache.delete(key);
+  };
+  const remember = (key, value) => {
+    if (cacheMs <= 0 || cacheLimit <= 0) return;
+    const now = Date.now();
+    for (const [oldKey, hit] of cache) if (hit.expires <= now) cache.delete(oldKey);
+    while (cache.size >= cacheLimit) cache.delete(cache.keys().next().value);
+    cache.set(key, { value, expires: now + cacheMs });
+  };
 
   async function sessionChat(cacheID, sessionID, namespace) {
     let chat = chats.get(cacheID);
@@ -901,8 +992,12 @@ export function createBridge(credential, ask, store, {
   return createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (request, response) => {
     const path = request.url?.split('?', 1)[0];
     if (request.method === 'GET' && path === '/health') {
-      const available = ready();
-      sendJson(response, available ? 200 : 503, { status: available ? 'ok' : 'starting', model: MODEL });
+      const available = healthProbe ? await healthProbe().catch(() => false) : ready();
+      sendJson(response, available ? 200 : 503, {
+        status: available ? 'ok' : 'starting',
+        model: MODEL,
+        ...(healthInfo?.() ?? {}),
+      });
       return;
     }
     const bearer = request.headers.authorization?.match(/^Bearer[ \t]+(\S+)$/i)?.[1];
@@ -920,6 +1015,21 @@ export function createBridge(credential, ask, store, {
       request.resume();
       response.setHeader('WWW-Authenticate', 'Bearer realm="gigachat-web-bridge"');
       sendJson(response, 401, { error: { message: 'Нужен ключ API моста.', type: 'authentication_error' } });
+      return;
+    }
+    if (identity.expired) {
+      request.resume();
+      sendJson(response, 403, {
+        error: { message: 'Срок действия ключа API истёк. Выпусти новый: npm run keys -- create.', type: 'authentication_error' },
+      });
+      return;
+    }
+    if (identity.limited) {
+      request.resume();
+      response.setHeader('Retry-After', String(identity.retryAfter ?? 3_600));
+      sendJson(response, 429, {
+        error: { message: 'Дневной лимит запросов по ключу исчерпан. Лимит сбрасывается в полночь UTC.', type: 'rate_limit_error' },
+      });
       return;
     }
     if (request.method === 'GET' && path === '/v1/models') {
@@ -951,49 +1061,69 @@ export function createBridge(credential, ask, store, {
       const reminder = reminderFor(clarify, request.headers['x-gigachat-client']);
       const body = await readRequest(request);
       if (response.destroyed) return;
-      if (pending.size >= maxPending) throw new BridgeError(429, 'Мост занят. Повтори запрос после завершения ответа.');
-
-      pending.add(controller);
-      const result = queue.then(async () => {
-        controller.signal.throwIfAborted();
-        const deadline = AbortSignal.timeout(timeoutMs);
-        const signal = AbortSignal.any([controller.signal, deadline]);
-        const { namespace } = identity;
-        const cacheID = `${namespace ?? ''}:${sessionID}`;
-        const complete = chat => browserCompletion(ask, body, signal, {
-          chat,
-          save: store && chat && (() => useChatStore(() => store.save(sessionID, chat, namespace))),
-          reminder,
-        });
-        try {
-          if (!sessionID) {
+      // Одинаковые запросы без привязки к чату можно отдать из кэша или
+      // дождаться уже выполняющегося ответа вместо повторного похода в браузер.
+      const cacheKey = cacheMs > 0 && body.stream !== true && !sessionID
+        && !(Array.isArray(body.tools) && body.tools.length)
+        ? fingerprint([identity.namespace ?? null, body.messages, body.model ?? MODEL, body.max_tokens, body.temperature])
+        : undefined;
+      let task;
+      if (cacheKey) {
+        const hit = cached(cacheKey);
+        task = hit ? Promise.resolve(hit) : inFlight.get(cacheKey);
+      }
+      if (!task) {
+        if (pending.size >= maxPending) throw new BridgeError(429, 'Мост занят. Повтори запрос после завершения ответа.');
+        pending.add(controller);
+        const result = queue.then(async () => {
+          controller.signal.throwIfAborted();
+          const deadline = AbortSignal.timeout(timeoutMs);
+          const signal = AbortSignal.any([controller.signal, deadline]);
+          const { namespace } = identity;
+          const cacheID = `${namespace ?? ''}:${sessionID}`;
+          const complete = chat => browserCompletion(ask, body, signal, {
+            chat,
+            save: store && chat && (() => useChatStore(() => store.save(sessionID, chat, namespace))),
+            reminder,
+          });
+          try {
+            if (!sessionID) {
+              try {
+                return await complete();
+              } catch (error) {
+                if (!(error instanceof ChatUnavailable)) throw error;
+                return await complete();
+              }
+            }
+            const chat = await sessionChat(cacheID, sessionID, namespace);
             try {
-              return await complete();
+              return await complete(chat);
             } catch (error) {
               if (!(error instanceof ChatUnavailable)) throw error;
-              return await complete();
+              await chat.page?.close().catch(() => {});
+              if (store) await useChatStore(() => store.remove(sessionID, namespace));
+              const fresh = {};
+              chats.set(cacheID, fresh);
+              return await complete(fresh);
             }
-          }
-          const chat = await sessionChat(cacheID, sessionID, namespace);
-          try {
-            return await complete(chat);
           } catch (error) {
-            if (!(error instanceof ChatUnavailable)) throw error;
-            await chat.page?.close().catch(() => {});
-            if (store) await useChatStore(() => store.remove(sessionID, namespace));
-            const fresh = {};
-            chats.set(cacheID, fresh);
-            return await complete(fresh);
+            if (deadline.aborted && !controller.signal.aborted) throw new BridgeError(504, 'Истекло время ожидания ответа ГигаЧата.');
+            throw error;
           }
-        } catch (error) {
-          if (deadline.aborted && !controller.signal.aborted) throw new BridgeError(504, 'Истекло время ожидания ответа ГигаЧата.');
-          throw error;
+        });
+        queue = result.catch(() => {});
+        if (cacheKey) {
+          inFlight.set(cacheKey, result);
+          result.then(value => remember(cacheKey, value), () => {});
+          result.then(() => inFlight.delete(cacheKey), () => inFlight.delete(cacheKey));
         }
-      }).finally(() => { pending.delete(controller); });
-      queue = result.catch(() => {});
-      const { answer, toolCall } = await result;
+        task = result.finally(() => { pending.delete(controller); });
+      }
+      const { answer, toolCall, usage, mode: answerMode, forcedFast } = await task;
       if (response.destroyed) return;
-      sendCompletion(response, answer, body.stream === true, toolCall, body.model);
+      setModeHeaders(response, { mode: answerMode, forcedFast }, body.model);
+      sendCompletion(response, answer, body.stream === true, toolCall, body.model ?? MODEL, usage);
+      recordUsage?.(identity.id);
     } catch (error) {
       request.resume();
       if (response.destroyed) return;
@@ -1001,7 +1131,7 @@ export function createBridge(credential, ask, store, {
       if (!known && !(error instanceof ChatUnavailable)) {
         console.error(`Ошибка браузерного моста: ${error.name}: ${error.message}\n${String(error.stack).split('\n').slice(0, 5).join('\n')}`);
       }
-      if (error.status === 429) response.setHeader('Retry-After', '5');
+      if (error.status === 429) response.setHeader('Retry-After', String(error.retryAfter ?? 5));
       const status = known ? error.status : error instanceof ChatUnavailable ? 503 : 422;
       const message = known ? error.message
         : error instanceof ChatUnavailable ? 'ГигаЧат не открыл чат. Повтори запрос.'
@@ -1061,22 +1191,161 @@ async function login(profile, browserOptions) {
 }
 
 async function serve(config, profile) {
-  const { host, port, state, headless, maxPending, timeoutMs, guest, sandbox, chromiumPath, clarify } = config;
+  const {
+    host, port, state, headless, maxPending, timeoutMs, guest, sandbox, chromiumPath, clarify,
+    warm, watchdogMs, canarySeconds,
+  } = config;
   const browserOptions = { sandbox, executablePath: chromiumPath };
   const keys = await openApiKeys(state);
   const connectHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
   const address = `http://${connectHost.includes(':') ? `[${connectHost}]` : connectHost}:${port}`;
   let context;
+  let warmPage;
   let stopping = false;
-  const bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent, attachments, mode) => {
+  let restarting;
+  let bridge;
+  let watchdog;
+  let canary;
+  let rewarm;
+
+  const clearWarmTimer = () => {
+    clearTimeout(rewarm);
+    rewarm = undefined;
+  };
+
+  const openWarm = async () => {
+    if (!warm || stopping || !context) return undefined;
+    if (warmPage && !warmPage.isClosed()) return warmPage;
+    const page = await context.newPage();
+    try {
+      await page.goto(HOME_URL.href, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      warmPage = page;
+      return page;
+    } catch (error) {
+      await page.close().catch(() => {});
+      throw error;
+    }
+  };
+
+  // После выдачи тёплой страницы готовим следующую, чтобы очередной запрос
+  // не ждал загрузки giga.chat.
+  const scheduleWarm = () => {
+    clearWarmTimer();
+    if (!warm || stopping) return;
+    rewarm = setTimeout(async () => {
+      rewarm = undefined;
+      if (stopping || restarting || !context || (warmPage && !warmPage.isClosed())) return;
+      try {
+        await openWarm();
+      } catch (error) {
+        console.error(`Тёплая страница не открылась: ${error.message}`);
+      }
+    }, 1_500);
+    rewarm.unref?.();
+  };
+
+  const takePage = async () => {
+    const page = warmPage;
+    warmPage = undefined;
+    scheduleWarm();
+    return page && !page.isClosed() ? page : undefined;
+  };
+
+  // Проверка настоящей готовности: на открытой странице должно быть поле ввода.
+  const probeReady = async () => {
+    if (!context || stopping) return false;
+    const page = warmPage && !warmPage.isClosed() && warmPage.url() !== 'about:blank' ? warmPage
+      : context.pages().find(candidate => !candidate.isClosed() && candidate.url() !== 'about:blank');
+    if (!page) return !warm;
+    try {
+      await page.locator(COMPOSER).first().waitFor({ state: 'visible', timeout: 5_000 });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const restart = reason => {
+    if (stopping) return Promise.resolve();
+    if (restarting) return restarting;
+    restarting = (async () => {
+      console.error(`Перезапуск Chromium: ${reason}`);
+      clearWarmTimer();
+      warmPage = undefined;
+      const previous = context;
+      context = undefined;
+      await previous?.close().catch(() => {});
+      if (stopping) return;
+      context = await launchBrowser(profile, { ...browserOptions, headless });
+      watchContext();
+      if (warm) await openWarm().catch(error => console.error(`Тёплая страница не открылась: ${error.message}`));
+      console.error('Chromium перезапущен.');
+    })().catch(error => {
+      console.error(`Не удалось перезапустить Chromium: ${error.message}`);
+    }).finally(() => {
+      restarting = undefined;
+      scheduleWarm();
+    });
+    return restarting;
+  };
+
+  function watchContext() {
+    const current = context;
+    current.once('close', () => {
+      if (context !== current) return;
+      context = undefined;
+      warmPage = undefined;
+      if (stopping) return;
+      if (!headless) {
+        console.error('Chromium завершился, мост останавливается.');
+        bridge.close();
+        process.exitCode = 1;
+        return;
+      }
+      void restart('Chromium завершился');
+    });
+  }
+
+  const startMonitor = () => {
+    clearInterval(watchdog);
+    if (watchdogMs > 0) {
+      watchdog = setInterval(async () => {
+        if (stopping || !context || restarting) return;
+        if (await probeReady()) return;
+        void restart('страница чата не отвечает');
+      }, watchdogMs);
+      watchdog.unref?.();
+    }
+    clearInterval(canary);
+    if (canarySeconds > 0) {
+      canary = setInterval(async () => {
+        if (stopping || !context || restarting) return;
+        try {
+          const answer = await askGigachat(context, 'Ответь одним словом: 42',
+            AbortSignal.timeout(120_000), undefined, undefined, { guest, mode: 'giga' });
+          if (!/\b42\b/.test(answer.text ?? '')) throw new Error(`неожиданный ответ: ${(answer.text ?? '').slice(0, 80)}`);
+          console.log('Канарейка: ГигаЧат ответил.');
+        } catch (error) {
+          console.error(`Канарейка: ${error.message}`);
+          void restart('канарейка не получила ответ');
+        }
+      }, canarySeconds * 1_000);
+      canary.unref?.();
+    }
+  };
+
+  bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent, attachments, mode) => {
     if (!context || stopping) throw new BridgeError(503, 'Chromium сейчас недоступен.');
-    return askGigachat(context, prompt, signal, chat, onSent, { guest, attachments, mode });
+    return askGigachat(context, prompt, signal, chat, onSent, { guest, attachments, mode, takePage });
   }, createChatStore(join(state, 'sessions')), {
-    ready: () => Boolean(context) && !stopping,
+    ready: () => Boolean(context) && !stopping && !restarting,
+    healthProbe: probeReady,
+    healthInfo: () => ({ guest }),
     maxPending,
     timeoutMs,
     maxOpenChats: headless ? 4 : Infinity,
     clarify,
+    recordUsage: id => keys.recordUsage(id),
   });
   try {
     bridge.listen(port, host);
@@ -1097,6 +1366,9 @@ async function serve(config, profile) {
 
   const stop = () => {
     stopping = true;
+    clearInterval(watchdog);
+    clearInterval(canary);
+    clearWarmTimer();
     bridge.close();
     if (context) void context.close().catch(() => {});
   };
@@ -1113,19 +1385,17 @@ async function serve(config, profile) {
     await context.close();
     return;
   }
-  context.once('close', () => {
-    context = undefined;
-    bridge.close();
-    if (headless && !stopping) {
-      console.error('Chromium неожиданно завершился.');
-      process.exitCode = 1;
-    }
-  });
+  watchContext();
+  if (warm) {
+    await openWarm().catch(error => console.error(`Тёплая страница не открылась: ${error.message}`));
+  }
+  scheduleWarm();
+  startMonitor();
   console.log(`Мост запущен: ${address}/v1`);
   console.log(guest
     ? 'Доступ: гостевой чат ГигаЧата без входа в аккаунт.'
     : 'Доступ: только аккаунт из профиля Chromium.');
-  if (!headless) {
+  if (!headless && !warm) {
     try {
       await openHome(context);
     } catch {
