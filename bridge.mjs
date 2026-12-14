@@ -1390,7 +1390,16 @@ export function createBridge(credential, ask, store, {
         task = result.finally(() => { pending.delete(controller); });
       }
       const { answer, toolCall, usage, mode: answerMode, forcedFast } = await task;
-      if (response.destroyed) return;
+      if (response.destroyed) {
+        appendTrace?.({
+          type: 'finish',
+          status: 'aborted',
+          httpStatus: 499,
+          durationMs: Date.now() - traced.started,
+          error: 'Клиент отключился до ответа',
+        });
+        return;
+      }
       if (traced) {
         appendTrace({
           type: 'finish',
@@ -1409,7 +1418,16 @@ export function createBridge(credential, ask, store, {
       recordUsage?.(identity.id);
     } catch (error) {
       request.resume();
-      if (response.destroyed) return;
+      if (response.destroyed) {
+        appendTrace?.({
+          type: 'finish',
+          status: 'aborted',
+          httpStatus: 499,
+          durationMs: Date.now() - traced.started,
+          error: 'Клиент отключился до ответа',
+        });
+        return;
+      }
       const known = error instanceof BridgeError;
       if (!known && !(error instanceof ChatUnavailable)) {
         console.error(`Ошибка браузерного моста: ${error.name}: ${error.message}\n${String(error.stack).split('\n').slice(0, 5).join('\n')}`);

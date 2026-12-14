@@ -32,6 +32,9 @@ let detailScroll = 0;
 let health = 'неизвестно';
 let healthAt = 0;
 
+const STALE_RUNNING_MS = 6 * 60_000;
+let lastStale = -1;
+
 function fit(text, width) {
   const value = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (width <= 0) return '';
@@ -66,8 +69,14 @@ function clock(value) {
 
 function status(req) {
   if (req.status === 'error') return { icon: '✗', text: `ошибка${req.finish?.httpStatus ? ` ${req.finish.httpStatus}` : ''}`, color: red };
+  if (req.status === 'aborted') return { icon: '⊘', text: 'прервано', color: dim };
   if (req.status === 'ok') return { icon: '✓', text: `ok ${req.durationMs ?? 0} мс`, color: green };
+  if (Date.now() - req.at > STALE_RUNNING_MS) return { icon: '?', text: 'нет итога', color: dim };
   return { icon: '●', text: 'выполняется', color: yellow };
+}
+
+function staleCount() {
+  return [...requests.values()].filter(req => req.status === 'running' && Date.now() - req.at > STALE_RUNNING_MS).length;
 }
 
 function statusText(req) {
@@ -122,7 +131,7 @@ function apply(record) {
   } else if (record.type === 'reply') {
     req.replies.push(record);
   } else if (record.type === 'finish') {
-    req.status = record.status === 'error' ? 'error' : 'ok';
+    req.status = ['error', 'aborted'].includes(record.status) ? record.status : 'ok';
     req.finish = record;
     req.durationMs = record.durationMs;
   }
@@ -456,6 +465,7 @@ function key(data) {
 
 async function checkHealth() {
   const url = process.env.GIGACHAT_HEALTH_URL || 'http://127.0.0.1:8765/health';
+  const before = health;
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(1_500) });
     const body = await response.json();
@@ -464,6 +474,7 @@ async function checkHealth() {
     health = 'offline';
   }
   healthAt = Date.now();
+  return health !== before;
 }
 
 async function main() {
@@ -502,8 +513,12 @@ async function main() {
   render();
   setInterval(async () => {
     const changed = await refresh().catch(() => false);
-    if (Date.now() - healthAt > 5_000) await checkHealth();
-    if (changed) render();
+    const healthChanged = Date.now() - healthAt > 5_000 ? await checkHealth() : false;
+    const stale = staleCount();
+    if (changed || healthChanged || stale !== lastStale) {
+      lastStale = stale;
+      render();
+    }
   }, 500);
 }
 
