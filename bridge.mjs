@@ -897,6 +897,29 @@ function parseLooseJson(text) {
     .replace(/[«»„“”‟″](\\*\s*[:,}\]])/g, '"$1'));
 }
 
+function missingJsonClosers(text) {
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  for (const char of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === '{' || char === '[') stack.push(char);
+    else if (char === '}' || char === ']') {
+      const open = stack.pop();
+      if (!open) return undefined;
+      if ((char === '}' && open !== '{') || (char === ']' && open !== '[')) return undefined;
+    }
+  }
+  if (inString) return undefined;
+  return stack.reverse().map(open => open === '{' ? '}' : ']').join('');
+}
+
 // Модель иногда добавляет лишние закрывающие скобки в конце вызова.
 function parseTolerantJson(text) {
   const direct = parseLooseJson(text);
@@ -906,6 +929,16 @@ function parseTolerantJson(text) {
     candidate = candidate.slice(0, -1).trimEnd();
     const value = parseLooseJson(candidate);
     if (value !== undefined) return value;
+  }
+  // Бывает и наоборот: сайт или модель теряют последнюю закрывающую скобку.
+  // Добавляем только незакрытые скобки и только если строка не оборвана.
+  const closers = missingJsonClosers(candidate);
+  if (closers) {
+    const value = parseLooseJson(candidate + closers);
+    if (value !== undefined) {
+      debugLog('в JSON вызова не хватало закрывающих скобок, дополнил:', closers);
+      return value;
+    }
   }
 }
 
@@ -973,7 +1006,7 @@ function parseToolCall(answer, protocol, plain = answer) {
     }
     const broken = [fenced?.[2], block, plainText.startsWith('{') ? plainText : undefined]
       .some(value => typeof value === 'string' && value.includes(protocol.nonce) && /\btool\\?_call\b/.test(value));
-    if (broken) throw new BridgeError(422, 'Сайт исказил JSON вызова инструмента.');
+    if (broken) throw new BridgeError(422, 'Не удалось разобрать JSON вызова инструмента: ответ оборван или искажён. Повтори запрос.');
     if (protocol.required) throw new BridgeError(422, 'ГигаЧат не вернул обязательный вызов инструмента.');
     return;
   }

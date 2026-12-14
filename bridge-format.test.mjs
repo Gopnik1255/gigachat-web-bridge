@@ -75,6 +75,7 @@ test('accepts JSON below the language label, with or without a code fence', asyn
     call => `JSON:\r\n\r\n${JSON.stringify(call, null, 2)}`,
     call => `json\n\n\`\`\`python\n${JSON.stringify(call)}\n\`\`\``,
     call => JSON.stringify({ ...call, arguments: JSON.stringify(call.arguments) }),
+    call => JSON.stringify(call).slice(0, -1),
   ];
   for (const render of replies) {
     const result = await complete(t, render);
