@@ -60,7 +60,8 @@ export function loadServerConfig(env = process.env) {
     warm: flag(env, 'GIGACHAT_WARM_PAGE', true),
     watchdogMs: integer(env, 'GIGACHAT_WATCHDOG_SECONDS', 600, 0, 86_400) * 1_000,
     canarySeconds: integer(env, 'GIGACHAT_CANARY_SECONDS', 0, 0, 86_400),
-    maxPending: integer(env, 'GIGACHAT_MAX_PENDING', 2, 1, 32),
+    maxPending: integer(env, 'GIGACHAT_MAX_PENDING', 16, 1, 128),
+    maxConcurrent: integer(env, 'GIGACHAT_MAX_CONCURRENT', 4, 1, 32),
     timeoutMs: integer(env, 'GIGACHAT_TIMEOUT_MS', 300_000, 1_000, 3_600_000),
   };
 }

@@ -1186,7 +1186,8 @@ export function createBridge(credential, ask, store, {
   ready = () => true,
   healthProbe,
   healthInfo,
-  maxPending = 2,
+  maxPending = 16,
+  maxConcurrent = 4,
   timeoutMs = 300_000,
   maxOpenChats = Infinity,
   clarify = 'auto',
@@ -1204,9 +1205,44 @@ export function createBridge(credential, ask, store, {
   };
   const pending = new Set();
   const chats = new Map();
+  const busyChats = new Set();
   const cache = new Map();
   const inFlight = new Map();
-  let queue = Promise.resolve();
+  const tails = new Map();
+  let active = 0;
+  const waiters = [];
+
+  // Параллельные запросы разных клиентов идут одновременно, но не больше
+  // maxConcurrent: браузер и сайт не выдерживают бесконечные вкладки.
+  const acquire = () => {
+    if (active < maxConcurrent) {
+      active++;
+      return Promise.resolve();
+    }
+    return new Promise(resolve => waiters.push(resolve));
+  };
+  const release = () => {
+    const next = waiters.shift();
+    if (next) next();
+    else active--;
+  };
+
+  // Один чат ГигаЧата — одна вкладка. Запросы одной сессии выполняем по
+  // очереди, иначе они перепутают сообщения в общем окне.
+  const serialized = async (key, work) => {
+    const previous = tails.get(key) ?? Promise.resolve();
+    let done;
+    const gate = new Promise(resolve => { done = resolve; });
+    const tail = previous.then(() => gate);
+    tails.set(key, tail);
+    await previous;
+    try {
+      return await work();
+    } finally {
+      done();
+      if (tails.get(key) === tail) tails.delete(key);
+    }
+  };
 
   const cached = key => {
     const hit = cache.get(key);
@@ -1229,9 +1265,13 @@ export function createBridge(credential, ask, store, {
     chats.delete(cacheID);
     chats.set(cacheID, chat);
     if (store && chats.size > maxOpenChats) {
-      const [oldID, oldChat] = chats.entries().next().value;
-      chats.delete(oldID);
-      await oldChat.page?.close().catch(() => {});
+      while (chats.size > maxOpenChats) {
+        const entry = [...chats].find(([id]) => !busyChats.has(id));
+        if (!entry) break;
+        const [oldID, oldChat] = entry;
+        chats.delete(oldID);
+        await oldChat.page?.close().catch(() => {});
+      }
     }
     return chat;
   }
@@ -1343,46 +1383,57 @@ export function createBridge(credential, ask, store, {
       if (!task) {
         if (pending.size >= maxPending) throw new BridgeError(429, 'Мост занят. Повтори запрос после завершения ответа.');
         pending.add(controller);
-        const result = queue.then(async () => {
-          controller.signal.throwIfAborted();
-          const deadline = AbortSignal.timeout(timeoutMs);
-          const signal = AbortSignal.any([controller.signal, deadline]);
+        const result = (async () => {
           const { namespace } = identity;
           const cacheID = `${namespace ?? ''}:${sessionID}`;
-          const complete = chat => browserCompletion(ask, body, signal, {
-            chat,
-            save: store && chat && (() => useChatStore(() => store.save(sessionID, chat, namespace))),
-            reminder,
-            clarify,
-            client,
-            trace: traceContext,
-          });
-          try {
-            if (!sessionID) {
-              try {
-                return await complete();
-              } catch (error) {
-                if (!(error instanceof ChatUnavailable)) throw error;
-                return await complete();
-              }
-            }
-            const chat = await sessionChat(cacheID, sessionID, namespace);
+          const run = async () => {
+            await acquire();
             try {
-              return await complete(chat);
-            } catch (error) {
-              if (!(error instanceof ChatUnavailable)) throw error;
-              await chat.page?.close().catch(() => {});
-              if (store) await useChatStore(() => store.remove(sessionID, namespace));
-              const fresh = {};
-              chats.set(cacheID, fresh);
-              return await complete(fresh);
+              controller.signal.throwIfAborted();
+              const deadline = AbortSignal.timeout(timeoutMs);
+              const signal = AbortSignal.any([controller.signal, deadline]);
+              const complete = chat => browserCompletion(ask, body, signal, {
+                chat,
+                save: store && chat && (() => useChatStore(() => store.save(sessionID, chat, namespace))),
+                reminder,
+                clarify,
+                client,
+                trace: traceContext,
+              });
+              if (sessionID) busyChats.add(cacheID);
+              try {
+                if (!sessionID) {
+                  try {
+                    return await complete();
+                  } catch (error) {
+                    if (!(error instanceof ChatUnavailable)) throw error;
+                    return await complete();
+                  }
+                }
+                const chat = await sessionChat(cacheID, sessionID, namespace);
+                try {
+                  return await complete(chat);
+                } catch (error) {
+                  if (!(error instanceof ChatUnavailable)) throw error;
+                  await chat.page?.close().catch(() => {});
+                  if (store) await useChatStore(() => store.remove(sessionID, namespace));
+                  const fresh = {};
+                  chats.set(cacheID, fresh);
+                  return await complete(fresh);
+                }
+              } catch (error) {
+                if (deadline.aborted && !controller.signal.aborted) throw new BridgeError(504, 'Истекло время ожидания ответа ГигаЧата.');
+                throw error;
+              } finally {
+                if (sessionID) busyChats.delete(cacheID);
+              }
+            } finally {
+              release();
             }
-          } catch (error) {
-            if (deadline.aborted && !controller.signal.aborted) throw new BridgeError(504, 'Истекло время ожидания ответа ГигаЧата.');
-            throw error;
-          }
-        });
-        queue = result.catch(() => {});
+          };
+          if (!sessionID) return await run();
+          return await serialized(cacheID, run);
+        })();
         if (cacheKey) {
           inFlight.set(cacheKey, result);
           result.then(value => remember(cacheKey, value), () => {});
@@ -1503,7 +1554,7 @@ async function login(profile, browserOptions) {
 
 async function serve(config, profile) {
   const {
-    host, port, state, headless, maxPending, timeoutMs, guest, sandbox, chromiumPath, clarify,
+    host, port, state, headless, maxPending, maxConcurrent, timeoutMs, guest, sandbox, chromiumPath, clarify,
     trace: traceEnabled, warm, watchdogMs, canarySeconds,
   } = config;
   const browserOptions = { sandbox, executablePath: chromiumPath };
@@ -1654,8 +1705,9 @@ async function serve(config, profile) {
     healthProbe: probeReady,
     healthInfo: () => ({ guest }),
     maxPending,
+    maxConcurrent,
     timeoutMs,
-    maxOpenChats: headless ? 4 : Infinity,
+    maxOpenChats: headless ? Math.max(4, maxConcurrent + 2) : Infinity,
     clarify,
     recordUsage: id => keys.recordUsage(id),
     trace: traceStore,

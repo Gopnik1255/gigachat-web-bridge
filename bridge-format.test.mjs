@@ -338,6 +338,30 @@ test('limits the server queue and releases it after a browser call times out', a
   assert.equal((await request(next)).status, 200);
 });
 
+test('разные сессии идут параллельно, запросы одной сессии — по очереди', async t => {
+  let active = 0;
+  let maxActive = 0;
+  const sessionActive = new Map();
+  const request = await startBridge(t, async prompt => {
+    const session = prompt.includes('A-') ? 'a' : 'b';
+    assert.equal(sessionActive.get(session) ?? 0, 0, 'один чат не должен обрабатываться параллельно');
+    sessionActive.set(session, 1);
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => setTimeout(resolve, 80));
+    active--;
+    sessionActive.delete(session);
+    return 'Готово';
+  }, undefined, { maxConcurrent: 2, maxPending: 4 });
+  const results = await Promise.all([
+    request([{ role: 'user', content: 'A-один' }], { session: 'ses_a' }),
+    request([{ role: 'user', content: 'A-два' }], { session: 'ses_a' }),
+    request([{ role: 'user', content: 'B-один' }], { session: 'ses_b' }),
+  ]);
+  assert.deepEqual(results.map(result => result.status), [200, 200, 200]);
+  assert.equal(maxActive, 2);
+});
+
 test('clarify=off убирает просьбу уточнять, clarify=auto добавляет её только клиенту OpenCode', async t => {
   const prompts = [];
   const ask = async prompt => {
