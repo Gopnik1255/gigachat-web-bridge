@@ -24,7 +24,7 @@ const MODEL_INFO = [...MODELS].map(([id, entry]) => ({
 const BODY_LIMIT = 4 * 1024 * 1024;
 const WEB_MESSAGE_LIMIT = 100_000;
 const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
-const AGENT_REMINDER = 'Главное правило: ты работаешь как агент OpenCode, а не как обычный чат ГигаЧата. Собственные инструменты сайта (code_sandbox, websearch, generate_image, память и другие) в этом чате отключены, не упоминай их и не пытайся ими пользоваться. Действия выполняет OpenCode на компьютере пользователя: когда задача просит создать или изменить файл, запустить команду или проверить окружение, верни только JSON-вызов инструмента OpenCode из списка. Не отвечай «не могу», не выводи код или команду вместо вызова и не пиши «Готово», пока результат инструмента не подтвердил успех.';
+const AGENT_REMINDER = 'Главное правило: ты работаешь как агент OpenCode, а не как обычный чат ГигаЧата. Собственные инструменты сайта (code_sandbox, websearch, generate_image, память и другие) в этом чате отключены, не упоминай их и не пытайся ими пользоваться. Действия выполняет OpenCode на компьютере пользователя: когда задача просит создать или изменить файл, запустить команду или проверить окружение, верни только JSON-вызов инструмента OpenCode из списка. Не отвечай «не могу», не выводи код или команду вместо вызова и не пиши «Готово», пока результат инструмента не подтвердил успех. Если инструмент вернул ошибку или не тот результат, не пиши «Что-то я запутался» и не проси переформулировать задачу: исправь аргументы или выбери другой инструмент и продолжай.';
 const HISTORY_CALL_LABEL = 'Запрос инструментов OpenCode:';
 const HISTORY_NOTE = 'Служебные строки истории о прошлых вызовах инструментов не повторяй в ответе: это записи о выполненных действиях, а не формат ответа.';
 function clarifyReminder(tool) {
@@ -38,6 +38,7 @@ const CACHE_TTL_MS = 60_000;
 const CACHE_LIMIT = 50;
 const SITE_DOWN_TEXT = /Не удалось загрузить|Проверьте подключение|не удалось подключиться|Что-то пошло не так|Сервис временно недоступен/i;
 const GUEST_LIMIT_TEXT = /(?:достигнут|исчерпан|закончился)[^.]{0,40}лимит|лимит[^.]{0,40}(?:сообщений|запросов)|Попробуйте (?:позже|завтра)/i;
+const CONFUSED_TEXT = /Что-то я запутался|Попробуйте переформулировать запрос|давайте попробуем выполнить его снова/i;
 const COMPOSER = '#chat-input-textarea';
 const SEND = 'form button[aria-label="Отправить"]';
 const STOP = 'form :is(button[aria-label^="Остановить"], [data-testid="cancelBtn"]):visible';
@@ -699,6 +700,33 @@ function toolInstructions(protocol, catalogue, previous) {
   ].join('\n')];
 }
 
+function recentTask(turns, added) {
+  const users = turns.filter(turn => turn.role === 'user');
+  const last = users.at(-1);
+  const text = turn => turn.text.replace(/\s+/g, ' ').trim();
+  if (last && added.includes(last) && text(last).length >= 40) return '';
+  const goal = last && text(last).length >= 40
+    ? last
+    : users.slice(0, -1).reverse().find(turn => text(turn).length >= 40);
+  return goal ? `Задача пользователя: ${text(goal).slice(0, 1_200)}` : '';
+}
+
+function userGoal(body) {
+  const users = body.messages.filter(message => message?.role === 'user');
+  const text = message => {
+    try {
+      return messageText(message.content).replace(/\s+/g, ' ').trim();
+    } catch {
+      return '';
+    }
+  };
+  const last = users.at(-1);
+  const goal = last && text(last).length >= 40
+    ? last
+    : users.slice(0, -1).reverse().find(message => text(message).length >= 40) ?? last;
+  return goal ? text(goal).slice(0, 1_200) : '';
+}
+
 function withReminder(prompt, reminder) {
   return reminder ? `${reminder}\n\n${prompt}` : prompt;
 }
@@ -760,7 +788,8 @@ function makePrompt(body, chat, reminder, { clarify = 'auto', client } = {}) {
       ? [clarifyReminder(askTool)]
       : ['Не задавай пользователю вопросов с вариантами в ответе: выбери самый безопасный разумный вариант и продолжи.'];
   const agentGuidance = client === 'opencode' && protocol ? [AGENT_REMINDER] : [];
-  const format = dialogue => withReminder([...updates, ...dialogue, task, ...tools, ...guidance, ...agentGuidance].filter(Boolean).join('\n\n'), reminder);
+  const context = client === 'opencode' && protocol ? recentTask(turns, added) : '';
+  const format = dialogue => withReminder([...updates, ...dialogue, context, task, ...tools, ...guidance, ...agentGuidance].filter(Boolean).join('\n\n'), reminder);
   const dialogue = added.length === 1 && added[0].role === 'user' && updates.length === 0
     ? [added[0].text] : added.map(turn => turn.display);
   if (attachments.length && dialogue.every(text => !text.trim())) {
@@ -995,6 +1024,17 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       if (failedReply(retryReply)) throw new BridgeError(502, 'ГигаЧат не смог сгенерировать ответ. Повтори запрос.');
       result = decode(retryReply);
       if (!result.toolCall) throw error;
+    }
+    // ГигаЧат иногда сдаётся фразой «Что-то я запутался». Это не ответ:
+    // возвращаем задачу и просим продолжить вместо переформулировки.
+    for (let round = 0; round < 2 && !result.toolCall && protocol && CONFUSED_TEXT.test(result.answer ?? ''); round++) {
+      debugLog('ГигаЧат запутался, повторяю с задачей');
+      const goal = userGoal(body);
+      const correction = `Не пиши «запутался» и не проси переформулировать. ${goal ? `Задача пользователя: ${goal}. ` : ''}Продолжай выполнять её: верни JSON-вызов подходящего инструмента из списка или дай итоговый ответ по уже полученным результатам.`;
+      const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
+      const retryReply = await ask(retryPrompt, signal, chat, undefined, undefined, mode);
+      if (failedReply(retryReply)) break;
+      result = decode(retryReply);
     }
     // Анкета сайта без инструмента question: отвечаем сами самым рекомендуемым
     // вариантом, чтобы браузер не ждал пользователя. Такие вопросы не теряются.

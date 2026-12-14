@@ -361,6 +361,28 @@ test('clarify=off убирает просьбу уточнять, clarify=auto �
   assert.equal(prompts[3], `${reminder}\n\nЧетвёртый.\n\nНе задавай пользователю вопросов с вариантами в ответе: выбери самый безопасный разумный вариант и продолжи.`);
 });
 
+test('напоминает задачу при коротком продолжении и повторяет ответ «запутался»', async t => {
+  const prompts = [];
+  let calls = 0;
+  const request = await startBridge(t, async prompt => {
+    prompts.push(prompt);
+    calls++;
+    return calls === 1 ? 'Что-то я запутался. Попробуйте переформулировать запрос.' : 'Готово';
+  });
+  const task = { role: 'user', content: 'Напиши простую программу для проверки Vulkan под Linux и сохрани её в файл.' };
+  const options = { session: 'ses_context', tools: [shellTool], openCode: true };
+  const first = await request([task], options);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.choices[0].message.content, 'Готово');
+  assert.match(prompts[1], /Не пиши «запутался»/);
+  assert.match(prompts[1], /Задача пользователя: Напиши простую программу/);
+
+  prompts.length = 0;
+  const second = await request([task, first.body.choices[0].message, { role: 'user', content: 'так делай' }], options);
+  assert.equal(second.status, 200);
+  assert.match(prompts[0], /Задача пользователя: Напиши простую программу/);
+});
+
 test('переименовывает question для сайта и возвращает исходное имя клиенту', async t => {
   const arguments_ = { questions: [{ question: 'Какой путь?', options: [{ label: 'SDK' }, { label: 'REST' }] }] };
   const prompts = [];
