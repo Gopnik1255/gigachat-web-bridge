@@ -1297,6 +1297,7 @@ export function createBridge(credential, ask, store, {
       pending.delete(controller);
     });
     let traced;
+    let appendTrace;
     try {
       if (request.method !== 'POST' || path !== '/v1/chat/completions') {
         throw new BridgeError(404, 'Неизвестный маршрут.');
@@ -1311,7 +1312,7 @@ export function createBridge(credential, ask, store, {
       const body = await readRequest(request);
       if (response.destroyed) return;
       traced = trace ? { id: randomUUID(), started: Date.now() } : undefined;
-      const appendTrace = record => {
+      appendTrace = record => {
         if (!traced) return;
         trace.append({ ...record, id: traced.id, at: new Date().toISOString() });
       };
@@ -1395,7 +1396,7 @@ export function createBridge(credential, ask, store, {
           type: 'finish',
           status: 'aborted',
           httpStatus: 499,
-          durationMs: Date.now() - traced.started,
+          durationMs: traced ? Date.now() - traced.started : 0,
           error: 'Клиент отключился до ответа',
         });
         return;
@@ -1423,7 +1424,7 @@ export function createBridge(credential, ask, store, {
           type: 'finish',
           status: 'aborted',
           httpStatus: 499,
-          durationMs: Date.now() - traced.started,
+          durationMs: traced ? Date.now() - traced.started : 0,
           error: 'Клиент отключился до ответа',
         });
         return;
