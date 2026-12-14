@@ -376,6 +376,16 @@ async function readAnswer(page, previousCount, signal, guest) {
   }
 }
 
+async function stopStillVisible(stop, timeout) {
+  try {
+    await stop.waitFor({ state: 'hidden', timeout });
+    return false;
+  } catch (error) {
+    if (error.name !== 'TimeoutError') throw error;
+    return true;
+  }
+}
+
 export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false, attachments, mode, takePage, pollAnswers } = {}) {
   signal.throwIfAborted();
   if (context.pages().some(page => new URL(page.url()).hostname === 'id.sber.ru')) throw loginRequired(guest);
@@ -403,8 +413,18 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
   let modeChanged = false;
   let cancellation;
   const cancel = () => {
-    if (!chat) cancellation ??= page.close().catch(() => {});
-    else if (sent) cancellation ??= stop.click({ timeout: 1_500 }).catch(() => {});
+    if (!chat) {
+      cancellation ??= page.close().catch(() => {});
+      return;
+    }
+    if (!sent) return;
+    cancellation ??= (async () => {
+      await stop.click({ timeout: 1_500 }).catch(() => {});
+      if (await stopStillVisible(stop, 3_000)) {
+        debugLog('генерация не остановилась, закрываю вкладку');
+        await page.close().catch(() => {});
+      }
+    })();
   };
   signal.addEventListener('abort', cancel, { once: true });
   try {
@@ -455,7 +475,11 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
     if (reopening && chat.last) {
       await page.locator(ASSISTANT).last().waitFor({ state: 'attached', timeout: 12_000 });
     }
-    await stop.waitFor({ state: 'hidden', timeout: 12_000 });
+    if (await stopStillVisible(stop, 12_000)) {
+      debugLog('кнопка «Остановить» не исчезла, останавливаю генерацию');
+      await stop.click({ timeout: 1_500 }).catch(() => {});
+      if (await stopStillVisible(stop, 5_000)) throw new ChatUnavailable();
+    }
 
     // Изображения гостевой чат принимает только в «Быстром ответе».
     const answerMode = attachments?.some(file => file.kind === 'image') ? 'giga' : mode;
@@ -1485,9 +1509,11 @@ export function createBridge(credential, ask, store, {
         console.error(`Ошибка браузерного моста: ${error.name}: ${error.message}\n${String(error.stack).split('\n').slice(0, 5).join('\n')}`);
       }
       if (error.status === 429) response.setHeader('Retry-After', String(error.retryAfter ?? 5));
-      const status = known ? error.status : error instanceof ChatUnavailable ? 503 : 422;
+      const timedOut = error?.name === 'TimeoutError';
+      const status = known ? error.status : error instanceof ChatUnavailable ? 503 : timedOut ? 504 : 422;
       const message = known ? error.message
         : error instanceof ChatUnavailable ? 'ГигаЧат не открыл чат. Повтори запрос.'
+        : timedOut ? 'ГигаЧат завис и не ответил. Повтори запрос.'
         : 'Ошибка браузера. Проверь открытое окно Chromium.';
       if (traced) {
         appendTrace({
