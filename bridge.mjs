@@ -11,6 +11,7 @@ import TurndownService from 'turndown';
 import { openApiKeys } from './api-keys.mjs';
 import { createChatStore, HOME_URL, savedChatURL } from './chat-store.mjs';
 import { loadServerConfig } from './server-config.mjs';
+import { createTraceStore, traceValue } from './trace-store.mjs';
 
 const MODEL = 'gigachat';
 // Режим ответа ГигаЧата: thinking включает в запросе featureFlags ["REASONING"].
@@ -964,19 +965,32 @@ function parseToolCall(answer, protocol, plain = answer) {
   return toolCallFor(protocol, tool.name, action.arguments);
 }
 
+function traceReply(reply) {
+  if (typeof reply === 'string') return { text: reply };
+  return {
+    text: reply?.text,
+    plain: reply?.plain,
+    poll: reply?.poll,
+    mode: reply?.mode,
+    forcedFast: reply?.forcedFast,
+  };
+}
+
 function failedReply(reply) {
   const text = typeof reply === 'string' ? reply : reply?.text ?? '';
   return /При генерации ответа произошла ошибка|Попробуйте отправить сообщение повторно/i.test(text);
 }
 
-async function browserCompletion(ask, body, signal, { chat, save, reminder, clarify, client }) {
+async function browserCompletion(ask, body, signal, { chat, save, reminder, clarify, client, trace }) {
   const { prompt, protocol, snapshot, requestKey, cached, attachments, mode } = makePrompt(body, chat, reminder, { clarify, client });
   if (cached) {
     await save?.();
     return cached;
   }
-  debugLog('запрос:', prompt.length, 'символов; инструменты:', protocol ? [...protocol.tools.keys()].join(', ') : 'нет');
+  const toolNames = protocol ? [...protocol.tools.keys()] : [];
+  debugLog('запрос:', prompt.length, 'символов; инструменты:', protocol ? toolNames.join(', ') : 'нет');
   if (process.env.GIGACHAT_LOG_PROMPTS) console.error('[gigachat] промпт:\n' + prompt);
+  trace?.prompt?.({ prompt, tools: toolNames, mode, kind: 'main' });
   const rememberPrompt = async () => {
     if (chat && chat.snapshot !== snapshot) {
       chat.snapshot = snapshot;
@@ -1013,6 +1027,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       await new Promise(resolve => setTimeout(resolve, WEB_RETRY_DELAYS[attempt]));
     }
     debugLog('сырой ответ:', (typeof reply === 'string' ? reply : JSON.stringify(reply)).slice(0, 4_000));
+    trace?.reply?.({ kind: 'main', reply });
     let result;
     try {
       result = decode(reply);
@@ -1020,7 +1035,9 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       if (!(error instanceof BridgeError)) throw error;
       const correction = `Вызов не распознан. Используй только инструмент из списка и nonce ${protocol.nonce}. Верни один блок: строка \`\`\`json, затем объект JSON с обычными двойными кавычками, затем строка \`\`\`. Сохрани аргументы в точности по задаче.`;
       const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
+      trace?.prompt?.({ prompt: retryPrompt, tools: toolNames, mode, kind: 'correction' });
       const retryReply = await ask(retryPrompt, signal, chat, undefined, undefined, mode);
+      trace?.reply?.({ kind: 'correction', reply: retryReply });
       if (failedReply(retryReply)) throw new BridgeError(502, 'ГигаЧат не смог сгенерировать ответ. Повтори запрос.');
       result = decode(retryReply);
       if (!result.toolCall) throw error;
@@ -1032,7 +1049,9 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       const goal = userGoal(body);
       const correction = `Не пиши «запутался» и не проси переформулировать. ${goal ? `Задача пользователя: ${goal}. ` : ''}Продолжай выполнять её: верни JSON-вызов подходящего инструмента из списка или дай итоговый ответ по уже полученным результатам.`;
       const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
+      trace?.prompt?.({ prompt: retryPrompt, tools: toolNames, mode, kind: 'confusion' });
       const retryReply = await ask(retryPrompt, signal, chat, undefined, undefined, mode);
+      trace?.reply?.({ kind: 'confusion', reply: retryReply });
       if (failedReply(retryReply)) break;
       result = decode(retryReply);
     }
@@ -1042,6 +1061,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       const option = result.poll.options[0]?.label;
       if (!option) break;
       reply = await ask(prompt, signal, chat, undefined, undefined, mode, { pollAnswers: [option] });
+      trace?.reply?.({ kind: 'poll', reply });
       if (failedReply(reply)) break;
       result = decode(reply);
     }
@@ -1171,6 +1191,7 @@ export function createBridge(credential, ask, store, {
   maxOpenChats = Infinity,
   clarify = 'auto',
   recordUsage,
+  trace,
   cacheMs = CACHE_TTL_MS,
   cacheLimit = CACHE_LIMIT,
 } = {}) {
@@ -1275,6 +1296,7 @@ export function createBridge(credential, ask, store, {
       controller.abort();
       pending.delete(controller);
     });
+    let traced;
     try {
       if (request.method !== 'POST' || path !== '/v1/chat/completions') {
         throw new BridgeError(404, 'Неизвестный маршрут.');
@@ -1288,6 +1310,24 @@ export function createBridge(credential, ask, store, {
       const reminder = reminderFor(client);
       const body = await readRequest(request);
       if (response.destroyed) return;
+      traced = trace ? { id: randomUUID(), started: Date.now() } : undefined;
+      const appendTrace = record => {
+        if (!traced) return;
+        trace.append({ ...record, id: traced.id, at: new Date().toISOString() });
+      };
+      appendTrace({
+        type: 'request',
+        session: sessionID ?? null,
+        client: client ?? null,
+        model: body.model ?? MODEL,
+        stream: body.stream === true,
+        namespace: identity.namespace ?? null,
+        request: traceValue(body),
+      });
+      const traceContext = traced && {
+        prompt: ({ prompt, tools, mode, kind }) => appendTrace({ type: 'prompt', kind, prompt, tools, mode }),
+        reply: ({ kind, reply }) => appendTrace({ type: 'reply', kind, reply: traceValue(traceReply(reply)) }),
+      };
       // Одинаковые запросы без привязки к чату можно отдать из кэша или
       // дождаться уже выполняющегося ответа вместо повторного похода в браузер.
       const cacheKey = cacheMs > 0 && body.stream !== true && !sessionID
@@ -1314,6 +1354,7 @@ export function createBridge(credential, ask, store, {
             reminder,
             clarify,
             client,
+            trace: traceContext,
           });
           try {
             if (!sessionID) {
@@ -1350,6 +1391,19 @@ export function createBridge(credential, ask, store, {
       }
       const { answer, toolCall, usage, mode: answerMode, forcedFast } = await task;
       if (response.destroyed) return;
+      if (traced) {
+        appendTrace({
+          type: 'finish',
+          status: 'ok',
+          httpStatus: 200,
+          durationMs: Date.now() - traced.started,
+          content: traceValue(answer),
+          toolCall: traceValue(toolCall),
+          usage,
+          mode: answerMode,
+          forcedFast,
+        });
+      }
       setModeHeaders(response, { mode: answerMode, forcedFast }, body.model);
       sendCompletion(response, answer, body.stream === true, toolCall, body.model ?? MODEL, usage);
       recordUsage?.(identity.id);
@@ -1365,6 +1419,15 @@ export function createBridge(credential, ask, store, {
       const message = known ? error.message
         : error instanceof ChatUnavailable ? 'ГигаЧат не открыл чат. Повтори запрос.'
         : 'Ошибка браузера. Проверь открытое окно Chromium.';
+      if (traced) {
+        appendTrace({
+          type: 'finish',
+          status: 'error',
+          httpStatus: status,
+          durationMs: Date.now() - traced.started,
+          error: message,
+        });
+      }
       sendJson(response, status, {
         error: {
           message,
@@ -1422,10 +1485,11 @@ async function login(profile, browserOptions) {
 async function serve(config, profile) {
   const {
     host, port, state, headless, maxPending, timeoutMs, guest, sandbox, chromiumPath, clarify,
-    warm, watchdogMs, canarySeconds,
+    trace: traceEnabled, warm, watchdogMs, canarySeconds,
   } = config;
   const browserOptions = { sandbox, executablePath: chromiumPath };
   const keys = await openApiKeys(state);
+  const traceStore = traceEnabled ? createTraceStore(state) : undefined;
   const connectHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
   const address = `http://${connectHost.includes(':') ? `[${connectHost}]` : connectHost}:${port}`;
   let context;
@@ -1575,6 +1639,7 @@ async function serve(config, profile) {
     maxOpenChats: headless ? 4 : Infinity,
     clarify,
     recordUsage: id => keys.recordUsage(id),
+    trace: traceStore,
   });
   try {
     bridge.listen(port, host);

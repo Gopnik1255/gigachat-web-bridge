@@ -9,6 +9,7 @@
     "start": "node bridge.mjs",
     "login": "node bridge.mjs --login",
     "keys": "node keys.mjs",
+    "tui": "node tui.mjs",
     "test": "node --test"
   },
   "dependencies": {
