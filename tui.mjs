@@ -224,6 +224,107 @@ function currentRequest() {
   return sessionRequests()[requestIndex];
 }
 
+function parseArguments(value) {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+function replyToolCall(reply) {
+  const value = typeof reply === 'string' ? { text: reply } : reply;
+  const candidates = [];
+  for (const text of [value?.text, value?.plain]) {
+    if (typeof text !== 'string') continue;
+    for (const block of text.matchAll(/```[\w.+#-]*\s*\r?\n([\s\S]*?)```/g)) candidates.push(block[1]);
+    candidates.push(text);
+  }
+  for (const candidate of candidates) {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start < 0 || end <= start) continue;
+    try {
+      const call = JSON.parse(candidate.slice(start, end + 1));
+      if (call?.type === 'tool_call' && typeof call.name === 'string') {
+        return { name: call.name, arguments: parseArguments(call.arguments) };
+      }
+    } catch {
+      // это был не вызов инструмента, покажем ответ как текст
+    }
+  }
+}
+
+function formatValue(value, indent = '') {
+  if (value === undefined) return [];
+  if (value === null) return [`${indent}null`];
+  if (typeof value === 'string') {
+    if (!value) return [`${indent}(пусто)`];
+    return value.replace(/\r\n?/g, '\n').split('\n').map(line => `${indent}${line}`);
+  }
+  if (typeof value !== 'object') return [`${indent}${String(value)}`];
+  if (Array.isArray(value)) {
+    if (!value.length) return [`${indent}(пусто)`];
+    const lines = [];
+    for (const item of value) {
+      const nested = formatValue(item, `${indent}  `);
+      lines.push(`${indent}- ${nested[0]?.trimStart() ?? ''}`);
+      lines.push(...nested.slice(1));
+    }
+    return lines;
+  }
+  const lines = [];
+  for (const [key, item] of Object.entries(value)) {
+    const nested = formatValue(item, `${indent}  `);
+    if (item && typeof item === 'object') {
+      lines.push(`${indent}${key}:`);
+      lines.push(...nested);
+    } else {
+      lines.push(`${indent}${key}: ${nested[0]?.trimStart() ?? ''}`);
+      lines.push(...nested.slice(1));
+    }
+  }
+  return lines;
+}
+
+function formatPoll(poll) {
+  const lines = [`Вопрос: ${poll.question ?? '—'}`];
+  for (const option of poll.options ?? []) lines.push(`- ${option?.label ?? option}`);
+  return lines.join('\n');
+}
+
+function formatReply(reply) {
+  const value = typeof reply === 'string' ? { text: reply } : reply;
+  const call = replyToolCall(value);
+  if (call) {
+    return [`Вызов инструмента: ${call.name}`, ...formatValue(call.arguments, '  ')].join('\n');
+  }
+  if (value?.poll) return formatPoll(value.poll);
+  const text = value?.text || value?.plain || '';
+  return text || '(пустой ответ)';
+}
+
+function formatFinish(finish) {
+  const status = finish.status === 'ok' ? 'ok'
+    : finish.status === 'error' ? 'ошибка'
+      : finish.status === 'aborted' ? 'прервано'
+        : finish.status ?? '—';
+  const parts = [status];
+  if (finish.httpStatus) parts.push(`HTTP ${finish.httpStatus}`);
+  if (finish.durationMs !== undefined) {
+    parts.push(finish.durationMs < 1_000 ? `${finish.durationMs} мс` : `${(finish.durationMs / 1_000).toFixed(1)} с`);
+  }
+  if (finish.mode) parts.push(finish.mode === 'giga' ? 'быстрый режим' : 'продуманный режим');
+  const lines = [parts.join(' · ')];
+  if (finish.usage) {
+    const usage = finish.usage;
+    lines.push(`Токены: запрос ${usage.prompt_tokens ?? '?'} · ответ ${usage.completion_tokens ?? '?'} · всего ${usage.total_tokens ?? '?'}`);
+  }
+  if (finish.error) lines.push(`Ошибка: ${finish.error}`);
+  return lines.join('\n');
+}
+
 function detailText(req, width) {
   if (!req) return ['Выбери запрос слева.'];
   const lines = [];
@@ -233,40 +334,31 @@ function detailText(req, width) {
     lines.push(...wrap(value, width));
     lines.push('');
   };
+  const kind = name => name && name !== 'main'
+    ? name === 'correction' ? ' · исправление'
+      : name === 'confusion' ? ' · после «запутался»'
+        : ` · ${name}`
+    : '';
   lines.push(`Сессия: ${req.session ?? '(без сессии)'}`);
   lines.push(`Время: ${clock(req.at)}   Модель: ${req.model || '-'}   Клиент: ${req.client || '-'}`);
   lines.push(`Статус: ${statusText(req)}`);
+  const messages = Array.isArray(req.request?.messages) ? req.request.messages.length : 0;
+  const tools = Array.isArray(req.request?.tools) ? req.request.tools.length : 0;
+  const size = req.request ? JSON.stringify(req.request).length : 0;
+  lines.push(`Запрос: ${messages} сообщ. · инструментов ${tools} · ${size.toLocaleString('ru-RU')} символов`);
   lines.push('');
-  add('ЗАПРОС OPENCODE', JSON.stringify(req.request, null, 2));
   for (const prompt of req.prompts) {
-    add(`ПРОМПТ В ГИГАЧАТ${prompt.kind && prompt.kind !== 'main' ? ` · ${prompt.kind}` : ''}`, prompt.prompt);
+    add(`ПРОМПТ В ГИГАЧАТ${kind(prompt.kind)}`, prompt.prompt);
   }
   for (const reply of req.replies) {
-    const value = reply.reply;
-    const text = typeof value === 'string'
-      ? value
-      : [
-        value?.text,
-        value?.plain && value.plain !== value.text ? `\n--- plain ---\n${value.plain}` : '',
-        value?.poll ? `\n--- анкета ---\n${JSON.stringify(value.poll, null, 2)}` : '',
-      ].filter(Boolean).join('\n');
-    add(`ОТВЕТ ГИГАЧАТА${reply.kind && reply.kind !== 'main' ? ` · ${reply.kind}` : ''}`, text);
+    add(`ОТВЕТ ГИГАЧАТА${kind(reply.kind)}`, formatReply(reply.reply));
   }
   if (req.finish) {
-    add('РЕЗУЛЬТАТ', JSON.stringify({
-      status: req.finish.status,
-      httpStatus: req.finish.httpStatus,
-      durationMs: req.finish.durationMs,
-      content: req.finish.content,
-      toolCall: req.finish.toolCall,
-      usage: req.finish.usage,
-      error: req.finish.error,
-      mode: req.finish.mode,
-      forcedFast: req.finish.forcedFast,
-    }, null, 2));
+    add('РЕЗУЛЬТАТ', formatFinish(req.finish));
   } else {
     add('РЕЗУЛЬТАТ', 'Запрос ещё выполняется…');
   }
+  add('ЗАПРОС OPENCODE · СЫРОЙ JSON', JSON.stringify(req.request, null, 2));
   return lines;
 }
 
