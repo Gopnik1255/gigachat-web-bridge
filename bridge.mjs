@@ -24,6 +24,7 @@ const MODEL_INFO = [...MODELS].map(([id, entry]) => ({
 const BODY_LIMIT = 4 * 1024 * 1024;
 const WEB_MESSAGE_LIMIT = 100_000;
 const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
+const AGENT_REMINDER = 'Ты — агент OpenCode. Если задача просит создать или изменить файлы, выполнить команды или проверить окружение, вызывай инструменты write, edit, shell и другие из списка. Не заменяй действие текстом с готовым кодом или командами и не пиши «Готово», пока результат инструмента не подтвердил успех.';
 const HISTORY_CALL_LABEL = 'Запрос инструментов OpenCode:';
 const HISTORY_NOTE = 'Служебные строки истории о прошлых вызовах инструментов не повторяй в ответе: это записи о выполненных действиях, а не формат ответа.';
 function clarifyReminder(tool) {
@@ -86,6 +87,10 @@ function loginRequired(guest) {
 
 function guestLimit() {
   return new BridgeError(429, 'Гостевой лимит ГигаЧата исчерпан. Повтори позже или подключи аккаунт через npm run login.', 3_600);
+}
+
+function debugLog(...args) {
+  if (process.env.GIGACHAT_DEBUG) console.error('[gigachat]', ...args);
 }
 
 function estimateTokens(text) {
@@ -309,6 +314,7 @@ async function readAnswer(page, previousCount, signal, guest) {
   let previous = '';
   let lastActivity = Date.now();
   let wasGenerating = false;
+  let lastStatus = '';
 
   for (;;) {
     signal.throwIfAborted();
@@ -322,14 +328,23 @@ async function readAnswer(page, previousCount, signal, guest) {
     const html = parts.map(part => part.html).join('\n\n');
     // Пока ГигаЧат «думает» или ищет информацию, ответа в DOM ещё нет.
     // Считаем это генерацией, чтобы не срабатывал таймаут «нет ответа».
+    const statusVisible = await status.isVisible().catch(() => false);
+    if (statusVisible) {
+      const statusText = (await status.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+      if (statusText && statusText !== lastStatus) {
+        lastStatus = statusText;
+        debugLog('статус:', statusText);
+      }
+    }
     const thinking = !streaming && !html && (
-      await status.isVisible().catch(() => false)
+      statusVisible
       || await message.evaluate(element => looksLikeThinking(element.textContent)).catch(() => false)
     );
     const generating = streaming || thinking;
     wasGenerating ||= generating;
     const poll = await readPoll(page);
     if (poll) {
+      debugLog('анкета сайта:', poll.question, '| варианты:', poll.options.map(option => option.label).join(' / '));
       const text = markdown.turndown(html).trim();
       return { text, plain: parts.map(part => part.plain).join('\n\n'), poll };
     }
@@ -743,7 +758,8 @@ function makePrompt(body, chat, reminder, { clarify = 'auto', client } = {}) {
     : askTool
       ? [clarifyReminder(askTool)]
       : ['Не задавай пользователю вопросов с вариантами в ответе: выбери самый безопасный разумный вариант и продолжи.'];
-  const format = dialogue => withReminder([...updates, ...dialogue, task, ...tools, ...guidance].filter(Boolean).join('\n\n'), reminder);
+  const agentGuidance = client === 'opencode' && protocol ? [AGENT_REMINDER] : [];
+  const format = dialogue => withReminder([...updates, ...dialogue, task, ...tools, ...guidance, ...agentGuidance].filter(Boolean).join('\n\n'), reminder);
   const dialogue = added.length === 1 && added[0].role === 'user' && updates.length === 0
     ? [added[0].text] : added.map(turn => turn.display);
   if (attachments.length && dialogue.every(text => !text.trim())) {
@@ -929,6 +945,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
     await save?.();
     return cached;
   }
+  debugLog('запрос:', prompt.length, 'символов; инструменты:', protocol ? [...protocol.tools.keys()].join(', ') : 'нет');
   const rememberPrompt = async () => {
     if (chat && chat.snapshot !== snapshot) {
       chat.snapshot = snapshot;
@@ -964,6 +981,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       }
       await new Promise(resolve => setTimeout(resolve, WEB_RETRY_DELAYS[attempt]));
     }
+    debugLog('сырой ответ:', (typeof reply === 'string' ? reply : JSON.stringify(reply)).slice(0, 4_000));
     let result;
     try {
       result = decode(reply);
@@ -990,6 +1008,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       if (repeated) result = { ...result, answer: repeated, toolCall: undefined };
     }
     if (chat && result.poll && result.toolCall) chat.pendingPoll = result.poll;
+    debugLog(result.toolCall ? `вызов ${result.toolCall.function.name}` : 'текстовый ответ');
     const completion = result.toolCall ? JSON.stringify(result.toolCall) : result.answer ?? '';
     const promptTokens = estimateTokens(prompt);
     const completionTokens = estimateTokens(completion);
