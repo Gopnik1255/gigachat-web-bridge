@@ -12,9 +12,20 @@ const shellTool = {
   type: 'function',
   function: { name: 'shell', parameters: { type: 'object' } },
 };
+const questionTool = {
+  type: 'function',
+  function: {
+    name: 'question',
+    parameters: {
+      type: 'object',
+      properties: { questions: { type: 'array', items: { type: 'object' } } },
+      required: ['questions'],
+    },
+  },
+};
 const reminder = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
-const clarify = 'Если у задачи есть несколько разумных путей, сначала предложи 2–3 варианта и спроси, какой выбрать, вместо того чтобы выбирать за пользователя.';
-const prefix = `${reminder}\n${clarify}`;
+const noQuestion = 'Не задавай пользователю вопросов с вариантами в ответе: выбери самый безопасный разумный вариант и продолжи.';
+const prefix = reminder;
 
 async function listen(t, server) {
   server.listen(0, '127.0.0.1');
@@ -143,7 +154,7 @@ test('reuses a chat, sends only new turns and instructions, and replays HTTP ret
 
   const unchanged = await request([...next, second.body.choices[0].message, { role: 'user', content: 'Третий вопрос.' }], options);
   assert.equal(unchanged.status, 200);
-  assert.equal(calls[3].prompt, `${prefix}\n\nТретий вопрос.`);
+  assert.equal(calls[3].prompt, `${prefix}\n\nТретий вопрос.\n\n${noQuestion}`);
 });
 
 test('sends a tool repair and the tool result without repeating the original prompt or catalogue', async t => {
@@ -198,7 +209,7 @@ test('an existing long session starts with recent context and subsequent message
   assert.match(prompts[0], /Ранние реплики этой сессии опущены[\s\S]+Последняя реплика/);
   const second = await request([...messages, first.body.choices[0].message, { role: 'user', content: 'Короткое продолжение.' }], options);
   assert.equal(second.status, 200);
-  assert.equal(prompts[1], `${prefix}\n\nКороткое продолжение.`);
+  assert.equal(prompts[1], `${prefix}\n\nКороткое продолжение.\n\n${noQuestion}`);
 });
 
 test('a compacted transcript adds the summary without resending its retained turns', async t => {
@@ -334,14 +345,40 @@ test('clarify=off убирает просьбу уточнять, clarify=auto �
     return 'Готово';
   };
   const off = await startBridge(t, ask, undefined, { clarify: 'off' });
-  await off([{ role: 'user', content: 'Первый.' }], { openCode: true });
-  assert.equal(prompts[0], `${reminder}\n\nПервый.`);
+  await off([{ role: 'user', content: 'Первый.' }], { openCode: true, tools: [questionTool] });
+  assert.ok(prompts[0].startsWith(`${reminder}\n\nПервый.`));
+  assert.doesNotMatch(prompts[0], /вызови инструмент|Не задавай/);
 
   const auto = await startBridge(t, ask, undefined, { clarify: 'auto' });
   await auto([{ role: 'user', content: 'Второй.' }]);
   assert.equal(prompts[1], 'Второй.');
-  await auto([{ role: 'user', content: 'Третий.' }], { openCode: true });
-  assert.equal(prompts[2], `${prefix}\n\nТретий.`);
+  await auto([{ role: 'user', content: 'Третий.' }], { openCode: true, tools: [questionTool] });
+  assert.ok(prompts[2].startsWith(`${prefix}\n\n`));
+  assert.match(prompts[2], /через инструмент ask_user_opencode/);
+  assert.doesNotMatch(prompts[2], /предложи 2–3 варианта/);
+
+  await auto([{ role: 'user', content: 'Четвёртый.' }], { openCode: true });
+  assert.equal(prompts[3], `${reminder}\n\nЧетвёртый.\n\nНе задавай пользователю вопросов с вариантами в ответе: выбери самый безопасный разумный вариант и продолжи.`);
+});
+
+test('переименовывает question для сайта и возвращает исходное имя клиенту', async t => {
+  const arguments_ = { questions: [{ question: 'Какой путь?', options: [{ label: 'SDK' }, { label: 'REST' }] }] };
+  const prompts = [];
+  const request = await startBridge(t, async prompt => {
+    prompts.push(prompt);
+    const nonce = prompt.match(/"nonce":"([a-f0-9-]+)"/)[1];
+    const name = prompts.length === 1 ? 'ask_user_opencode' : 'question';
+    return JSON.stringify({ type: 'tool_call', nonce, name, arguments: arguments_ });
+  });
+  for (const name of ['ask_user_opencode', 'question']) {
+    const result = await request([{ role: 'user', content: `Спроси через ${name}.` }], { tools: [questionTool], openCode: true });
+    assert.equal(result.status, 200);
+    const call = result.body.choices[0].message.tool_calls[0].function;
+    assert.equal(call.name, 'question');
+    assert.deepEqual(JSON.parse(call.arguments), arguments_);
+  }
+  assert.match(prompts[0], /"name":"ask_user_opencode"/);
+  assert.doesNotMatch(prompts[0], /"name":"question"/);
 });
 
 test('восстанавливает вызов, если ГигаЧат пересказал служебную строку истории', async t => {

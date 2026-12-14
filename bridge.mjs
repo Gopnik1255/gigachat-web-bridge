@@ -26,7 +26,9 @@ const WEB_MESSAGE_LIMIT = 100_000;
 const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
 const HISTORY_CALL_LABEL = 'Запрос инструментов OpenCode:';
 const HISTORY_NOTE = 'Служебные строки истории о прошлых вызовах инструментов не повторяй в ответе: это записи о выполненных действиях, а не формат ответа.';
-const CLARIFY_REMINDER = 'Если у задачи есть несколько разумных путей, сначала предложи 2–3 варианта и спроси, какой выбрать, вместо того чтобы выбирать за пользователя.';
+function clarifyReminder(tool) {
+  return `Любой вопрос к пользователю задавай только через инструмент ${tool} из списка инструментов OpenCode: он покажет вопрос и варианты в клиенте. Оформи вызов как обычно — одним JSON-блоком с type, nonce, name и arguments по схеме. Не задавай вопросы и не перечисляй варианты обычным текстом: сайт показывает их собственной анкетой, которую OpenCode не видит.`;
+}
 const ANSWER_IDLE_MS = 150_000;
 const NO_ANSWER_MS = 60_000;
 const WEB_RETRY_DELAYS = [500, 1_000];
@@ -249,6 +251,56 @@ async function needsLogin(page, guest = false) {
     || await page.getByRole('button', { name: 'Войти', exact: true }).first().isVisible();
 }
 
+async function readPoll(page) {
+  return page.evaluate(() => {
+    const radios = [...document.querySelectorAll('input[type=radio]')]
+      .filter(radio => radio.offsetParent !== null);
+    if (!radios.length) return null;
+    const labelFor = radio => {
+      const label = radio.closest('label')
+        ?? (radio.id ? document.querySelector(`label[for="${CSS.escape(radio.id)}"]`) : null);
+      return (label?.innerText ?? radio.parentElement?.innerText ?? '').replace(/\s+/g, ' ').trim();
+    };
+    let box = radios[0];
+    while (box?.parentElement && !/Вопрос\s+\d+\s+из\s+\d+/.test(box.innerText || '')) box = box.parentElement;
+    if (!box || box === document.body || !/Вопрос\s+\d+\s+из\s+\d+/.test(box.innerText || '')) return null;
+    const options = radios.map(radio => ({ label: labelFor(radio) })).filter(option => option.label);
+    let question = (box.innerText || '').replace(/\s+/g, ' ').trim();
+    for (const option of options) question = question.split(option.label).join(' ');
+    question = question
+      .replace(/Вопрос\s+\d+\s+из\s+\d+/g, ' ')
+      .replace(/(?:Пропустить|Отправить)/g, ' ')
+      .replace(/ГигаЧат может ошибаться.*$/i, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return { question: question.slice(0, 1_000), options };
+  }).catch(() => null);
+}
+
+async function answerPoll(page, answers) {
+  const radios = page.locator('input[type=radio]:visible');
+  const count = await radios.count().catch(() => 0);
+  if (!count) return false;
+  for (const answer of answers) {
+    let index = 0;
+    for (let candidate = 0; candidate < count; candidate++) {
+      const text = await radios.nth(candidate).evaluate(radio =>
+        (radio.closest('label') ?? radio.parentElement)?.innerText?.replace(/\s+/g, ' ').trim() ?? '').catch(() => '');
+      if (text.includes(answer)) {
+        index = candidate;
+        break;
+      }
+    }
+    await radios.nth(index).check({ force: true, timeout: 5_000 }).catch(async () => {
+      await radios.nth(index).click({ force: true, timeout: 5_000 }).catch(() => {});
+    });
+  }
+  const submit = page.getByRole('button', { name: /^Отправить$/ }).last();
+  if (!(await submit.count().catch(() => 0))) return false;
+  await submit.click({ timeout: 10_000 }).catch(() => {});
+  return true;
+}
+
 async function readAnswer(page, previousCount, signal, guest) {
   const messages = page.locator(ASSISTANT);
   const message = messages.last();
@@ -276,6 +328,11 @@ async function readAnswer(page, previousCount, signal, guest) {
     );
     const generating = streaming || thinking;
     wasGenerating ||= generating;
+    const poll = await readPoll(page);
+    if (poll) {
+      const text = markdown.turndown(html).trim();
+      return { text, plain: parts.map(part => part.plain).join('\n\n'), poll };
+    }
     const now = Date.now();
     if (generating || html !== previous) lastActivity = now;
     previous = html;
@@ -302,9 +359,16 @@ async function readAnswer(page, previousCount, signal, guest) {
   }
 }
 
-export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false, attachments, mode, takePage } = {}) {
+export async function askGigachat(context, prompt, signal, chat, onSent, { guest = false, attachments, mode, takePage, pollAnswers } = {}) {
   signal.throwIfAborted();
   if (context.pages().some(page => new URL(page.url()).hostname === 'id.sber.ru')) throw loginRequired(guest);
+  if (pollAnswers?.length && chat?.page && !chat.page.isClosed()) {
+    const previousCount = await chat.page.locator(ASSISTANT).count().catch(() => 0);
+    if (await answerPoll(chat.page, pollAnswers)) {
+      const answer = await readAnswer(chat.page, previousCount, signal, guest);
+      return { ...answer, mode: undefined, forcedFast: false };
+    }
+  }
   const needsPage = !chat?.page || chat.page.isClosed();
   if (needsPage && chat?.snapshot && !chat.url) throw new ChatUnavailable();
   let reusedWarm = false;
@@ -454,13 +518,18 @@ function toolProtocolFor(body) {
   if (choice && typeof choice === 'object' && typeof selected !== 'string') return;
 
   const tools = new Map();
+  const aliases = new Map();
   for (const tool of body.tools) {
     if (tool?.type !== 'function') continue;
     const { name, description, parameters } = tool.function ?? {};
     if (typeof name !== 'string' || !name || (selected && name !== selected)) continue;
-    tools.set(name, { name, description, parameters });
+    // ГигаЧат после обновления перехватывает имя question своей анкетой в
+    // браузере. Под другим именем модель оформит обычный вызов OpenCode.
+    const forwarded = name === 'question' ? 'ask_user_opencode' : name;
+    if (forwarded !== name) aliases.set(forwarded, name);
+    tools.set(forwarded, { name: forwarded, description, parameters });
   }
-  if (tools.size) return { tools, nonce: randomUUID(), required: choice === 'required' || Boolean(selected) };
+  if (tools.size) return { tools, aliases, nonce: randomUUID(), required: choice === 'required' || Boolean(selected) };
 }
 
 function messageText(content) {
@@ -554,11 +623,35 @@ function newTurns(turns, previous = []) {
   return turns.filter((turn, index) => index > anchor || !known.has(turn.key));
 }
 
+function sampleValue(schema, depth = 0) {
+  if (!schema || depth > 4) return 'значение';
+  if (Array.isArray(schema.enum) && schema.enum.length) return schema.enum[0];
+  switch (schema.type) {
+    case 'string':
+      return 'значение';
+    case 'number':
+    case 'integer':
+      return 0;
+    case 'boolean':
+      return false;
+    case 'array':
+      return [sampleValue(schema.items, depth + 1)];
+    case 'object': {
+      const properties = schema.properties ?? {};
+      const keys = (Array.isArray(schema.required) ? schema.required : Object.keys(properties)).slice(0, 3);
+      return Object.fromEntries(keys.filter(key => properties[key]).map(key => [key, sampleValue(properties[key], depth + 1)]));
+    }
+    default:
+      return 'значение';
+  }
+}
+
 function toolInstructions(protocol, catalogue, previous) {
   if (!protocol) return previous ? ['Инструменты OpenCode недоступны для этого ответа.'] : [];
   const sample = protocol.tools.values().next().value;
-  const sampleArgs = Object.fromEntries(Object.entries(sample?.parameters?.properties ?? {}).slice(0, 1)
-    .map(([key, schema]) => [key, schema?.type === 'string' ? 'значение' : 0]));
+  const properties = sample?.parameters?.properties ?? {};
+  const keys = (Array.isArray(sample?.parameters?.required) ? sample.parameters.required : Object.keys(properties)).slice(0, 2);
+  const sampleArgs = Object.fromEntries(keys.filter(key => properties[key]).map(key => [key, sampleValue(properties[key])]));
   const example = JSON.stringify({ type: 'tool_call', nonce: protocol.nonce, name: sample?.name ?? 'имя_инструмента', arguments: sampleArgs });
   const known = new Map(previous);
   const changed = catalogue.filter(([name, hash]) => hash !== known.get(name)).map(([name]) => protocol.tools.get(name));
@@ -594,14 +687,11 @@ function withReminder(prompt, reminder) {
   return reminder ? `${reminder}\n\n${prompt}` : prompt;
 }
 
-function reminderFor(clarify, client) {
-  const lines = [];
-  if (client === 'opencode') lines.push(OPENCODE_REMINDER);
-  if (clarify === 'always' || (clarify === 'auto' && client === 'opencode')) lines.push(CLARIFY_REMINDER);
-  return lines.join('\n');
+function reminderFor(client) {
+  return client === 'opencode' ? OPENCODE_REMINDER : '';
 }
 
-function makePrompt(body, chat, reminder) {
+function makePrompt(body, chat, reminder, { clarify = 'auto', client } = {}) {
   const model = MODELS.get(body?.model);
   if (!model) throw new BridgeError(404, `Выбери модель: ${[...MODELS.keys()].join(', ')}.`);
   if (body.n != null && body.n !== 1) throw new BridgeError(400, 'Мост возвращает один вариант ответа: n=1.');
@@ -619,6 +709,9 @@ function makePrompt(body, chat, reminder) {
 
   const previous = chat?.snapshot;
   const protocol = toolProtocolFor(body);
+  if (process.env.GIGACHAT_LOG_TOOLS && protocol) {
+    console.error(`Инструменты запроса: ${[...protocol.tools.keys()].join(', ')}`);
+  }
   const catalogue = protocol && [...protocol.tools].map(([name, tool]) => [name, fingerprint(tool)]);
   const snapshot = { instructions: instructions.map(block => block.stamp), turns: turns.map(turn => turn.key), tools: catalogue };
   const requestKey = chat && fingerprint([snapshot.instructions, snapshot.turns, Object.fromEntries(catalogue ?? []), protocol?.required, model.mode]);
@@ -641,7 +734,16 @@ function makePrompt(body, chat, reminder) {
     if (body.temperature < 0.4) task += ' Отвечай кратко и по существу, без лишних деталей.';
     else if (body.temperature > 0.75) task += ' Отвечай подробно и развёрнуто: с примерами и пояснениями.';
   }
-  const format = dialogue => withReminder([...updates, ...dialogue, task, ...tools].filter(Boolean).join('\n\n'), reminder);
+  // Уточняющие вопросы должны идти через инструмент OpenCode. Собственная
+  // анкета сайта («Вопрос 1 из 1», радиокнопки) до клиента не доходит.
+  const needsClarify = clarify === 'always' || (clarify === 'auto' && client === 'opencode');
+  const askTool = [...(protocol?.tools.keys() ?? [])]
+    .find(name => (protocol.aliases?.get(name) ?? name) === 'question');
+  const guidance = !needsClarify ? []
+    : askTool
+      ? [clarifyReminder(askTool)]
+      : ['Не задавай пользователю вопросов с вариантами в ответе: выбери самый безопасный разумный вариант и продолжи.'];
+  const format = dialogue => withReminder([...updates, ...dialogue, task, ...tools, ...guidance].filter(Boolean).join('\n\n'), reminder);
   const dialogue = added.length === 1 && added[0].role === 'user' && updates.length === 0
     ? [added[0].text] : added.map(turn => turn.display);
   if (attachments.length && dialogue.every(text => !text.trim())) {
@@ -695,8 +797,24 @@ function toolCallFor(protocol, name, rawArguments) {
   return {
     id: `call_${randomUUID().replaceAll('-', '')}`,
     type: 'function',
-    function: { name: tool.name, arguments: JSON.stringify(fileWrite ? { path: args.path, content: args.content } : args) },
+    function: {
+      name: protocol.aliases?.get(tool.name) ?? tool.name,
+      arguments: JSON.stringify(fileWrite ? { path: args.path, content: args.content } : args),
+    },
   };
+}
+
+function pollToQuestion(poll, protocol) {
+  if (!protocol || !poll?.options?.length) return;
+  const entry = [...protocol.tools].find(([name]) => (protocol.aliases?.get(name) ?? name) === 'question');
+  if (!entry) return;
+  return toolCallFor(protocol, entry[0], {
+    questions: [{
+      question: poll.question || 'Нужно уточнение по задаче',
+      header: 'ГигаЧат',
+      options: poll.options.map(({ label }) => ({ label })),
+    }],
+  });
 }
 
 // GigaChat иногда заменяет кавычки типографскими парами «…».
@@ -722,6 +840,12 @@ function parseTolerantJson(text) {
 
 // GigaChat иногда повторяет служебную строку истории вместо блока вызова.
 // Разбираем такой ответ, чтобы вызов не потерялся и не ушёл клиенту текстом.
+function forwardedTool(protocol, name) {
+  if (protocol.tools.has(name)) return protocol.tools.get(name);
+  const entry = [...(protocol.aliases ?? [])].find(([, original]) => original === name);
+  return entry ? protocol.tools.get(entry[0]) : undefined;
+}
+
 function echoedToolCalls(answer, protocol) {
   const at = answer.lastIndexOf(HISTORY_CALL_LABEL);
   if (at === -1) return [];
@@ -735,11 +859,12 @@ function echoedToolCalls(answer, protocol) {
   const calls = [];
   for (const item of list) {
     const fn = item?.function ?? item?.tool_call?.function;
-    if (typeof fn?.name !== 'string' || !protocol.tools.has(fn.name)) continue;
+    const tool = typeof fn?.name === 'string' ? forwardedTool(protocol, fn.name) : undefined;
+    if (!tool) continue;
     const raw = item?.function === undefined ? item?.arguments : fn.arguments;
     const args = typeof raw === 'string' ? parseLooseJson(raw) : raw;
     if (!args || typeof args !== 'object' || Array.isArray(args)) continue;
-    calls.push(toolCallFor(protocol, fn.name, args));
+    calls.push(toolCallFor(protocol, tool.name, args));
   }
   return calls;
 }
@@ -782,13 +907,13 @@ function parseToolCall(answer, protocol, plain = answer) {
     return;
   }
   if (action.nonce !== protocol.nonce) {
-    if (protocol.required || (protocol.tools.has(action.name) && Object.hasOwn(action, 'arguments'))) {
+    if (protocol.required || (forwardedTool(protocol, action.name) && Object.hasOwn(action, 'arguments'))) {
       throw new BridgeError(422, 'ГигаЧат вернул неверный идентификатор вызова инструмента.');
     }
     return;
   }
 
-  const tool = protocol.tools.get(action.name);
+  const tool = forwardedTool(protocol, action.name);
   if (!tool) throw new BridgeError(422, 'ГигаЧат запросил инструмент, который OpenCode не выдал для этого запроса.');
   return toolCallFor(protocol, tool.name, action.arguments);
 }
@@ -798,8 +923,8 @@ function failedReply(reply) {
   return /При генерации ответа произошла ошибка|Попробуйте отправить сообщение повторно/i.test(text);
 }
 
-async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
-  const { prompt, protocol, snapshot, requestKey, cached, attachments, mode } = makePrompt(body, chat, reminder);
+async function browserCompletion(ask, body, signal, { chat, save, reminder, clarify, client }) {
+  const { prompt, protocol, snapshot, requestKey, cached, attachments, mode } = makePrompt(body, chat, reminder, { clarify, client });
   if (cached) {
     await save?.();
     return cached;
@@ -813,13 +938,25 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
   };
   const decode = reply => {
     const source = typeof reply === 'string' ? { text: reply } : reply ?? {};
-    const { text, plain, mode: usedMode, forcedFast } = source;
-    return { answer: text, toolCall: parseToolCall(text, protocol, plain), mode: usedMode, forcedFast };
+    const { text, plain, mode: usedMode, forcedFast, poll } = source;
+    const toolCall = parseToolCall(text, protocol, plain) ?? pollToQuestion(poll, protocol);
+    return { answer: text, toolCall, mode: usedMode, forcedFast, poll };
   };
+  const pending = chat?.pendingPoll;
+  const lastMessage = body.messages.at(-1);
+  let pendingAnswers;
+  if (pending && lastMessage?.role === 'tool') {
+    const text = messageText(lastMessage.content);
+    pendingAnswers = pending.options.map(({ label }) => label).filter(label => text.includes(label));
+    if (!pendingAnswers.length) pendingAnswers = [pending.options[0]?.label].filter(Boolean);
+    chat.pendingPoll = undefined;
+  }
   try {
     let reply;
     for (let attempt = 0; ; attempt++) {
-      reply = await ask(prompt, signal, chat, rememberPrompt, attempt === 0 ? attachments : undefined, mode);
+      reply = await ask(prompt, signal, chat, rememberPrompt,
+        attempt === 0 && !pendingAnswers ? attachments : undefined, mode,
+        attempt === 0 && pendingAnswers ? { pollAnswers: pendingAnswers } : undefined);
       await rememberPrompt();
       if (!failedReply(reply)) break;
       if (attempt === WEB_RETRY_DELAYS.length) {
@@ -839,10 +976,20 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder }) {
       result = decode(retryReply);
       if (!result.toolCall) throw error;
     }
+    // Анкета сайта без инструмента question: отвечаем сами самым рекомендуемым
+    // вариантом, чтобы браузер не ждал пользователя. Такие вопросы не теряются.
+    for (let round = 0; round < 2 && result.poll && !result.toolCall; round++) {
+      const option = result.poll.options[0]?.label;
+      if (!option) break;
+      reply = await ask(prompt, signal, chat, undefined, undefined, mode, { pollAnswers: [option] });
+      if (failedReply(reply)) break;
+      result = decode(reply);
+    }
     if (result.toolCall) {
       const repeated = repeatedToolResult(body.messages, result.toolCall);
       if (repeated) result = { ...result, answer: repeated, toolCall: undefined };
     }
+    if (chat && result.poll && result.toolCall) chat.pendingPoll = result.poll;
     const completion = result.toolCall ? JSON.stringify(result.toolCall) : result.answer ?? '';
     const promptTokens = estimateTokens(prompt);
     const completionTokens = estimateTokens(completion);
@@ -1076,7 +1223,8 @@ export function createBridge(credential, ask, store, {
       if (sessionID !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionID)) {
         throw new BridgeError(400, 'Некорректный идентификатор сессии OpenCode.');
       }
-      const reminder = reminderFor(clarify, request.headers['x-gigachat-client']);
+      const client = request.headers['x-gigachat-client'];
+      const reminder = reminderFor(client);
       const body = await readRequest(request);
       if (response.destroyed) return;
       // Одинаковые запросы без привязки к чату можно отдать из кэша или
@@ -1103,6 +1251,8 @@ export function createBridge(credential, ask, store, {
             chat,
             save: store && chat && (() => useChatStore(() => store.save(sessionID, chat, namespace))),
             reminder,
+            clarify,
+            client,
           });
           try {
             if (!sessionID) {
@@ -1352,9 +1502,9 @@ async function serve(config, profile) {
     }
   };
 
-  bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent, attachments, mode) => {
+  bridge = createBridge(keys.authenticate, (prompt, signal, chat, onSent, attachments, mode, extra) => {
     if (!context || stopping) throw new BridgeError(503, 'Chromium сейчас недоступен.');
-    return askGigachat(context, prompt, signal, chat, onSent, { guest, attachments, mode, takePage });
+    return askGigachat(context, prompt, signal, chat, onSent, { guest, attachments, mode, takePage, ...extra });
   }, createChatStore(join(state, 'sessions')), {
     ready: () => Boolean(context) && !stopping && !restarting,
     healthProbe: probeReady,
