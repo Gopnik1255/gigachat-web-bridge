@@ -24,7 +24,7 @@ const MODEL_INFO = [...MODELS].map(([id, entry]) => ({
 const BODY_LIMIT = 4 * 1024 * 1024;
 const WEB_MESSAGE_LIMIT = 100_000;
 const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
-const AGENT_REMINDER = 'Ты — агент OpenCode. Если задача просит создать или изменить файлы, выполнить команды или проверить окружение, вызывай инструменты write, edit, shell и другие из списка. Не заменяй действие текстом с готовым кодом или командами и не пиши «Готово», пока результат инструмента не подтвердил успех.';
+const AGENT_REMINDER = 'Главное правило: ты работаешь как агент OpenCode, а не как обычный чат ГигаЧата. Собственные инструменты сайта (code_sandbox, websearch, generate_image, память и другие) в этом чате отключены, не упоминай их и не пытайся ими пользоваться. Действия выполняет OpenCode на компьютере пользователя: когда задача просит создать или изменить файл, запустить команду или проверить окружение, верни только JSON-вызов инструмента OpenCode из списка. Не отвечай «не могу», не выводи код или команду вместо вызова и не пиши «Готово», пока результат инструмента не подтвердил успех.';
 const HISTORY_CALL_LABEL = 'Запрос инструментов OpenCode:';
 const HISTORY_NOTE = 'Служебные строки истории о прошлых вызовах инструментов не повторяй в ответе: это записи о выполненных действиях, а не формат ответа.';
 function clarifyReminder(tool) {
@@ -677,6 +677,7 @@ function toolInstructions(protocol, catalogue, previous) {
     if (changed.length) instructions.push('Новые или обновлённые инструменты OpenCode:', ...changed.map(tool => JSON.stringify(tool)));
     if (removed.length) instructions.push(`Сейчас недоступны: ${removed.join(', ')}.`);
     instructions.push(HISTORY_NOTE);
+    instructions.push('Когда нужно выполнить действие, верни JSON-вызов инструмента OpenCode, не ограничивайся советом и не используй инструменты сайта.');
     instructions.push('В конце вызова ровно две закрывающие скобки: одна для arguments, вторая для всего объекта.');
     instructions.push(`Для этого ответа используй текущий идентификатор вызова: ${JSON.stringify({ nonce: protocol.nonce })}. ${requirement}`);
     return [instructions.join('\n')];
@@ -692,7 +693,7 @@ function toolInstructions(protocol, catalogue, previous) {
     'Укажи name из списка и объект arguments по его схеме. Сохрани nonce. Вызывай по одному инструменту, следующий шаг делай после результата.',
     'В конце вызова ровно две закрывающие скобки: одна закрывает arguments, вторая — весь объект вызова. Третья ломает JSON.',
     HISTORY_NOTE,
-    'Когда нужно выполнить действие, запроси инструмент, не ограничивайся советом. Подтверждай выполнение по полученному результату.',
+    'Когда нужно выполнить действие, верни JSON-вызов инструмента OpenCode, не ограничивайся советом и не используй инструменты сайта.',
     requirement,
     'JSON вызова всегда помещай между отдельными строками ```json и ```. Вне блока сайт меняет кавычки и формат вызова ломается.',
   ].join('\n')];
@@ -946,6 +947,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
     return cached;
   }
   debugLog('запрос:', prompt.length, 'символов; инструменты:', protocol ? [...protocol.tools.keys()].join(', ') : 'нет');
+  if (process.env.GIGACHAT_LOG_PROMPTS) console.error('[gigachat] промпт:\n' + prompt);
   const rememberPrompt = async () => {
     if (chat && chat.snapshot !== snapshot) {
       chat.snapshot = snapshot;
