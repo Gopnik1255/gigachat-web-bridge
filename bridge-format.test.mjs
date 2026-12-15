@@ -183,8 +183,9 @@ test('sends a tool repair and the tool result without repeating the original pro
   }
   assert.match(calls[1].prompt, /\n\nВызов не распознан/);
   assert.match(calls[2].prompt, /Уникальный результат команды/);
+  assert.match(calls[2].prompt, /Задача пользователя: Выполни команду/);
   for (const call of calls.slice(1)) {
-    assert.doesNotMatch(call.prompt, /Исходные инструкции|Выполни команду|"parameters"|Запрос инструментов OpenCode/);
+    assert.doesNotMatch(call.prompt, /Исходные инструкции|"parameters"|Запрос инструментов OpenCode/);
   }
   const nextNonce = calls[2].prompt.match(/"nonce":"([a-f0-9-]+)"/)[1];
   assert.ok(!calls[0].prompt.includes(nextNonce));

@@ -729,11 +729,18 @@ function recentTask(turns, added) {
   const users = turns.filter(turn => turn.role === 'user');
   const last = users.at(-1);
   const text = turn => turn.text.replace(/\s+/g, ' ').trim();
-  if (last && added.includes(last) && text(last).length >= 40) return '';
-  const goal = last && text(last).length >= 40
-    ? last
-    : users.slice(0, -1).reverse().find(turn => text(turn).length >= 40);
-  return goal ? `Задача пользователя: ${text(goal).slice(0, 1_200)}` : '';
+  if (!last) return '';
+  if (added.includes(last)) {
+    // Реплика пользователя уже в промпте; если она короткая («так делай»),
+    // напоминаем предыдущую задачу.
+    if (text(last).length >= 40) return '';
+    const goal = users.slice(0, -1).reverse().map(text).find(Boolean);
+    return goal ? `Задача пользователя: ${goal.slice(0, 1_200)}` : '';
+  }
+  // После результата инструмента реплика пользователя не входит в новый
+  // текст промпта — добавляем её всегда, даже короткую.
+  const goal = text(last);
+  return goal ? `Задача пользователя: ${goal.slice(0, 1_200)}` : '';
 }
 
 function userGoal(body) {
