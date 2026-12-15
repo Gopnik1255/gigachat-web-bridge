@@ -1,0 +1,18 @@
+[Unit]
+Description=GigaChat Web Bridge API (headless, user)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/gigachat-web-bridge
+ExecStart=%h/gigachat-web-bridge/deploy/start-headless.sh
+Environment=GIGACHAT_DATA_DIR=%h/.local/share/gigachat-web-bridge
+Environment=GIGACHAT_HEADLESS=1
+EnvironmentFile=-%h/.config/gigachat-web-bridge.env
+Restart=on-failure
+RestartSec=3s
+KillMode=mixed
+TimeoutStopSec=40s
+
+[Install]
+WantedBy=default.target

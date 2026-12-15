@@ -99,6 +99,24 @@ sudo systemctl daemon-reload && sudo systemctl enable --now gigachat-web-bridge
 
 Служба запускает `node bridge.mjs` через `/usr/bin/env node`, поэтому Node.js может лежать в `/usr/local/bin` или `/opt/node22`. Если Chromium лежит не там, где ждёт Playwright, укажи `GIGACHAT_CHROMIUM_PATH=/usr/bin/chromium-browser`.
 
+### Headless-запуск без root
+
+Для запуска от обычного пользователя есть скрипт `deploy/start-headless.sh`: он выставляет `GIGACHAT_HEADLESS=1`, читает при необходимости `.env` из корня репозитория и запускает `bridge.mjs`. Вручную:
+
+```sh
+npm run start:headless
+```
+
+Пользовательская systemd-служба (без `sudo`) ставится из каталога репозитория:
+
+```sh
+sh deploy/install-user-service.sh
+systemctl --user status gigachat-web-bridge
+journalctl --user -u gigachat-web-bridge -f
+```
+
+Скрипт создаёт `~/.config/systemd/user/gigachat-web-bridge.service`, включает автозапуск и перезапускает мост. Настройки можно класть в `~/.config/gigachat-web-bridge.env` — служба подхватит их через `EnvironmentFile`.
+
 ## Гостевой режим (по умолчанию)
 
 `GIGACHAT_GUEST=auto` — мост открывает giga.chat и пользуется гостевым чатом без входа. Ограничения гостя задаёт сам ГигаЧат: меньшее число сообщений и функций, история может очищаться. Когда лимит закончится, API вернёт `403` с подсказкой.
