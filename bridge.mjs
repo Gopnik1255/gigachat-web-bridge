@@ -859,13 +859,43 @@ function parseJson(text) {
   }
 }
 
+const TOOL_ARG_ALIASES = {
+  path: ['file', 'filePath', 'file_path', 'filename', 'file_name'],
+  content: ['contents', 'text', 'data'],
+  oldString: ['old_string', 'oldText', 'old_text'],
+  newString: ['new_string', 'newText', 'new_text'],
+  command: ['cmd'],
+  workdir: ['cwd', 'workDir', 'workingDirectory', 'working_directory'],
+};
+
+// ГигаЧат иногда называет поля по-своему (file/filePath вместо path).
+// Подставляем значение в поле из схемы OpenCode, не меняя остальные.
+function normalizeToolArgs(tool, args) {
+  const properties = tool.parameters?.properties;
+  if (!properties || typeof properties !== 'object') return args;
+  let changed = false;
+  const normalized = { ...args };
+  for (const [key, aliases] of Object.entries(TOOL_ARG_ALIASES)) {
+    if (!Object.hasOwn(properties, key) || normalized[key] !== undefined) continue;
+    for (const alias of aliases) {
+      if (normalized[alias] === undefined) continue;
+      normalized[key] = normalized[alias];
+      if (!Object.hasOwn(properties, alias)) delete normalized[alias];
+      changed = true;
+      break;
+    }
+  }
+  return changed ? normalized : args;
+}
+
 function toolCallFor(protocol, name, rawArguments) {
   const tool = protocol.tools.get(name);
   if (!tool) throw new BridgeError(422, 'ГигаЧат запросил инструмент, который OpenCode не выдал для этого запроса.');
-  const args = typeof rawArguments === 'string' ? parseJson(rawArguments) : rawArguments;
-  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+  const raw = typeof rawArguments === 'string' ? parseJson(rawArguments) : rawArguments;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new BridgeError(422, 'ГигаЧат вернул неверные аргументы инструмента: ожидался объект JSON.');
   }
+  const args = normalizeToolArgs(tool, raw);
 
   const properties = tool.parameters?.properties;
   const fileWrite = tool.name === 'write' && properties?.path?.type === 'string' && properties?.content?.type === 'string';
@@ -1097,7 +1127,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       result = decode(reply);
     } catch (error) {
       if (!(error instanceof BridgeError)) throw error;
-      const correction = `Вызов не распознан. Используй только инструмент из списка и nonce ${protocol.nonce}. Верни один блок: строка \`\`\`json, затем объект JSON с обычными двойными кавычками, затем строка \`\`\`. Сохрани аргументы в точности по задаче.`;
+      const correction = `Вызов не распознан: ${error.message} Используй только инструмент из списка и nonce ${protocol.nonce}. Верни один блок: строка \`\`\`json, затем объект JSON с обычными двойными кавычками, затем строка \`\`\`. Имена полей бери строго из схемы инструмента. Сохрани аргументы в точности по задаче.`;
       const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
       trace?.prompt?.({ prompt: retryPrompt, tools: toolNames, mode, kind: 'correction' });
       const retryReply = await ask(retryPrompt, signal, chat, undefined, undefined, mode);
