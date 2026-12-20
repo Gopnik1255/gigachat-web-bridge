@@ -77,7 +77,7 @@ SSE выдаёт готовый ответ после завершения ге�
 python3 tools/uchi-shot.py
 ```
 
-Нужны Python-модули `PIL`, `requests`, `tkinter` и `gi` (PyGObject), а также запущенный мост. Выбор области идёт через системный портал GNOME (`xdg-desktop-portal`).
+Нужны Python-модули `PIL`, `requests`, `tkinter` и `gi` (PyGObject), а также запущенный мост. На KDE Plasma область выбирается через `spectacle -r`, на остальных рабочих столах — через системный портал (`xdg-desktop-portal`).
 
 ## Установка на любом Linux
 

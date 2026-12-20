@@ -54,6 +54,31 @@ def api_key():
     raise RuntimeError("Не найден ключ моста (bridge.key). Мост запущен?")
 
 
+def spectacle_screenshot():
+    """KDE Plasma (Wayland/X11): выделение области через Spectacle."""
+    import subprocess
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    dst = CACHE_DIR / f"task_{stamp}_{uuid.uuid4().hex[:4]}.png"
+    try:
+        subprocess.run(
+            ["spectacle", "-r", "-b", "-n", "-o", str(dst)],
+            timeout=300,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if dst.exists() and dst.stat().st_size > 0:
+        return dst
+    return None
+
+
+def is_kde():
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    return "KDE" in desktop or os.environ.get("KDE_FULL_SESSION", "").lower() == "true"
+
+
 def portal_screenshot():
     """Нативный выбор области экрана через xdg-desktop-portal.
 
@@ -364,7 +389,7 @@ class UchiShot:
         error = None
         path = None
         try:
-            path = portal_screenshot()
+            path = spectacle_screenshot() if is_kde() else portal_screenshot()
         except Exception as exc:  # noqa: BLE001
             error = str(exc)
         finally:
