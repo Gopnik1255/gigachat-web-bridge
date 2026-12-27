@@ -26,7 +26,7 @@ const BODY_LIMIT = 4 * 1024 * 1024;
 const WEB_MESSAGE_LIMIT = 100_000;
 const OPENCODE_REMINDER = 'Помни: следуй действующим инструкциям OpenCode для этого чата.';
 const DRAWING_RULE = 'Рисунки и картинки — исключение: если пользователь просит нарисовать, сгенерировать или создать изображение, не вызывай инструменты OpenCode (включая execute и generate_image) и не отказывайся — нарисуй сам, как обычный чат ГигаЧата, встроенной генерацией изображений и выведи готовую картинку Markdown-изображением в ответе.';
-const AGENT_REMINDER = `Главное правило: ты работаешь как агент OpenCode, а не как обычный чат ГигаЧата. Собственные инструменты сайта (code_sandbox, websearch, память и другие) в этом чате отключены, не упоминай их и не пытайся ими пользоваться. Действия выполняет OpenCode на компьютере пользователя: когда задача просит создать или изменить файл, запустить команду или проверить окружение, верни только JSON-вызов инструмента OpenCode из списка. ${DRAWING_RULE} Не отвечай «не могу», не выводи код или команду вместо вызова и не пиши «Готово», пока результат инструмента не подтвердил успех. Если инструмент вернул ошибку или не тот результат, не пиши «Что-то я запутался» и не проси переформулировать задачу: исправь аргументы или выбери другой инструмент и продолжай.`;
+const AGENT_REMINDER = `Главное правило: ты работаешь как агент OpenCode, а не как обычный чат ГигаЧата. Собственные инструменты сайта (code_sandbox, websearch, память и другие) в этом чате отключены, не упоминай их и не пытайся ими пользоваться. Действия выполняет OpenCode на компьютере пользователя: когда задача просит создать или изменить файл, запустить команду или проверить окружение, верни только JSON-вызов инструмента OpenCode из списка. У тебя есть доступ к инструментам OpenCode из списка: они реально выполняются на компьютере пользователя, а результаты приходят следующим сообщением. Никогда не отвечай, что у тебя нет доступа к файлам, shell, командам или папке проекта, и не называй себя обычным текстовым помощником. ${DRAWING_RULE} Не отвечай «не могу», не выводи код или команду вместо вызова и не пиши «Готово», пока результат инструмента не подтвердил успех. Если инструмент вернул ошибку или не тот результат, не пиши «Что-то я запутался» и не проси переформулировать задачу: исправь аргументы или выбери другой инструмент и продолжай.`;
 const HISTORY_CALL_LABEL = 'Запрос инструментов OpenCode:';
 const HISTORY_NOTE = 'Служебные строки истории о прошлых вызовах инструментов не повторяй в ответе: это записи о выполненных действиях, а не формат ответа.';
 function clarifyReminder(tool) {
@@ -41,6 +41,7 @@ const CACHE_LIMIT = 50;
 const SITE_DOWN_TEXT = /Не удалось загрузить|Проверьте подключение|не удалось подключиться|Что-то пошло не так|Сервис временно недоступен/i;
 const GUEST_LIMIT_TEXT = /(?:достигнут|исчерпан|закончился)[^.]{0,40}лимит|лимит[^.]{0,40}(?:сообщений|запросов)|Попробуйте (?:позже|завтра)/i;
 const CONFUSED_TEXT = /Что-то я запутался|Попробуйте переформулировать запрос|давайте попробуем выполнить его снова/i;
+const NO_TOOL_ACCESS_TEXT = /(?:нет|не\s+имею)(?:\s+ни)?\s+доступа\s+(?:к|ко)\s+(?:файловой\s+системе|файлам|командам|шеллу|терминалу|папке|инструментам|твоим\s+сессиям)|я\s*[—–-]?\s*текстовый\s+ии(?:\s*-\s*)?помощник/i;
 const COMPOSER = '#chat-input-textarea';
 const SEND = 'form button[aria-label="Отправить"]';
 const STOP = 'form :is(button[aria-label^="Остановить"], [data-testid="cancelBtn"]):visible';
@@ -701,6 +702,7 @@ function toolInstructions(protocol, catalogue, previous) {
   if (previous) {
     const removed = [...known.keys()].filter(name => !protocol.tools.has(name));
     const instructions = [];
+    instructions.push(`Доступные инструменты OpenCode: ${[...protocol.tools.keys()].join(', ')}. Они реально выполняются на компьютере пользователя, результаты придут следующим сообщением.`);
     if (changed.length) instructions.push('Новые или обновлённые инструменты OpenCode:', ...changed.map(tool => JSON.stringify(tool)));
     if (removed.length) instructions.push(`Сейчас недоступны: ${removed.join(', ')}.`);
     instructions.push(HISTORY_NOTE);
@@ -1011,13 +1013,20 @@ function echoedToolCalls(answer, protocol) {
   return calls;
 }
 
+// «Например» в пояснении — не метка примера, иначе реальный вызов теряется.
+const EXAMPLE_BLOCK_NOTE = /(?<![\p{L}\p{N}_])(?:пример|образец|example|format)(?![\p{L}\p{N}_])/iu;
+
+function fencedBlocks(text) {
+  return [...text.matchAll(/(`{3,}|~{3,})[ \t]*[\w.+#-]*[ \t]*\r?\n([\s\S]+?)(?:\r?\n\1|$)/g)]
+    .map(match => ({ index: match.index, value: match[2] }));
+}
+
 // Модель иногда добавляет пояснение перед блоком вызова — берём последний
 // блок кода, если он не помечен как пример.
 function blockToolCall(answer) {
-  const blocks = [...answer.matchAll(/(`{3,}|~{3,})[ \t]*[\w.+#-]*[ \t]*\r?\n([\s\S]+?)\r?\n\1/g)];
-  const block = blocks.at(-1);
-  if (!block || /пример|example|образец|формат/i.test(answer.slice(0, block.index))) return;
-  return block[2];
+  const block = fencedBlocks(answer).at(-1);
+  if (!block || EXAMPLE_BLOCK_NOTE.test(answer.slice(0, block.index))) return;
+  return block.value;
 }
 
 function parseToolCall(answer, protocol, plain = answer) {
@@ -1026,6 +1035,7 @@ function parseToolCall(answer, protocol, plain = answer) {
   const fenced = /^(`{3,}|~{3,})[ \t]*[\w.+#-]*[ \t]*\r?\n([\s\S]+?)\r?\n\1$/i.exec(text);
   // For a bare reply, DOM text avoids escapes added when converting to Markdown.
   const plainText = withoutJsonLabel(plain);
+  const blocks = fencedBlocks(answer);
   const block = blockToolCall(answer);
   const payloads = [fenced?.[2], block, plainText].filter(value => value !== undefined);
   let action;
@@ -1042,8 +1052,11 @@ function parseToolCall(answer, protocol, plain = answer) {
     if (answer.includes(HISTORY_CALL_LABEL) && /["«]function["»]\s*:/.test(answer)) {
       throw new BridgeError(422, 'ГигаЧат пересказал прошлый вызов вместо нового.');
     }
-    const broken = [fenced?.[2], block, plainText.startsWith('{') ? plainText : undefined]
-      .some(value => typeof value === 'string' && value.includes(protocol.nonce) && /\btool\\?_call\b/.test(value));
+    const broken = [fenced?.[2], block, ...blocks.map(entry => entry.value), plainText.startsWith('{') ? plainText : undefined]
+      .some(value => typeof value === 'string'
+        && value.includes(protocol.nonce)
+        && /\btool\\?_call\b/.test(value)
+        && parseTolerantJson(value.trim())?.type !== 'tool_call');
     if (broken) throw new BridgeError(422, 'Не удалось разобрать JSON вызова инструмента: ответ оборван или искажён. Повтори запрос.');
     if (protocol.required) throw new BridgeError(422, 'ГигаЧат не вернул обязательный вызов инструмента.');
     return;
@@ -1128,7 +1141,7 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       result = decode(reply);
     } catch (error) {
       if (!(error instanceof BridgeError)) throw error;
-      const correction = `Вызов не распознан: ${error.message} Используй только инструмент из списка и nonce ${protocol.nonce}. Верни один блок: строка \`\`\`json, затем объект JSON с обычными двойными кавычками, затем строка \`\`\`. Имена полей бери строго из схемы инструмента. Сохрани аргументы в точности по задаче.`;
+      const correction = `Вызов не распознан: ${error.message} Используй только инструмент из списка (${toolNames.join(', ')}) и nonce ${protocol.nonce}. Верни один блок: строка \`\`\`json, затем объект JSON с обычными двойными кавычками, затем строка \`\`\`. Имена полей бери строго из схемы инструмента. Сохрани аргументы в точности по задаче.`;
       const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
       trace?.prompt?.({ prompt: retryPrompt, tools: toolNames, mode, kind: 'correction' });
       const retryReply = await ask(retryPrompt, signal, chat, undefined, undefined, mode);
@@ -1142,11 +1155,24 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
     for (let round = 0; round < 2 && !result.toolCall && protocol && CONFUSED_TEXT.test(result.answer ?? ''); round++) {
       debugLog('ГигаЧат запутался, повторяю с задачей');
       const goal = userGoal(body);
-      const correction = `Не пиши «запутался» и не проси переформулировать. ${goal ? `Задача пользователя: ${goal}. ` : ''}Продолжай выполнять её: верни JSON-вызов подходящего инструмента из списка или дай итоговый ответ по уже полученным результатам.`;
+      const correction = `Не пиши «запутался» и не проси переформулировать. ${goal ? `Задача пользователя: ${goal}. ` : ''}Продолжай выполнять её: верни JSON-вызов подходящего инструмента из списка (${toolNames.join(', ')}) или дай итоговый ответ по уже полученным результатам.`;
       const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
       trace?.prompt?.({ prompt: retryPrompt, tools: toolNames, mode, kind: 'confusion' });
       const retryReply = await ask(retryPrompt, signal, chat, undefined, undefined, mode);
       trace?.reply?.({ kind: 'confusion', reply: retryReply });
+      if (failedReply(retryReply)) break;
+      result = decode(retryReply);
+    }
+    // ГигаЧат иногда отвечает как обычный текстовый помощник без доступа к
+    // shell, хотя инструменты OpenCode ему переданы. Напоминаем и повторяем.
+    for (let round = 0; round < 2 && !result.toolCall && protocol && client === 'opencode' && NO_TOOL_ACCESS_TEXT.test(result.answer ?? ''); round++) {
+      debugLog('ГигаЧат отрицает доступ к инструментам, повторяю');
+      const goal = userGoal(body);
+      const correction = `Ты работаешь агентом OpenCode, и у тебя есть доступ к инструментам OpenCode (${toolNames.join(', ')}): они реально выполняются на компьютере пользователя, результаты придут следующим сообщением. Не отвечай, что у тебя нет доступа к файлам, shell или командам, и не называй себя обычным текстовым помощником. ${goal ? `Задача пользователя: ${goal}. ` : ''}Верни JSON-вызов подходящего инструмента из списка, чтобы проверить окружение и выполнить задачу.`;
+      const retryPrompt = chat ? withReminder(correction, reminder) : `${prompt}\n\n${correction}`;
+      trace?.prompt?.({ prompt: retryPrompt, tools: toolNames, mode, kind: 'no_access' });
+      const retryReply = await ask(retryPrompt, signal, chat, undefined, undefined, mode);
+      trace?.reply?.({ kind: 'no_access', reply: retryReply });
       if (failedReply(retryReply)) break;
       result = decode(retryReply);
     }

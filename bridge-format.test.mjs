@@ -121,6 +121,41 @@ test('keeps JSON examples and disabled calls as plain text', async t => {
   assert.equal(disabled.attempts, 1);
 });
 
+test('находит вызов после отказа со словом «например» и повторяет оборванный блок', async t => {
+  const afterProse = await complete(
+    t,
+    call => `Я не могу подключиться, например, без доступа к сессии.\n\n\`\`\`json\n${JSON.stringify(call)}\n\`\`\``,
+  );
+  assertShellCall(afterProse);
+  assert.equal(afterProse.attempts, 1);
+
+  const broken = await complete(t, (call, attempt, prompt) => {
+    if (attempt === 1) {
+      return `Я текстовый ИИ-помощник, например, не имею доступа.\n\n\`\`\`json\n${JSON.stringify(call).slice(0, -20)}\n\`\`\``;
+    }
+    assert.match(prompt, /Вызов не распознан/);
+    return `\`\`\`json\n${JSON.stringify(call)}\n\`\`\``;
+  });
+  assertShellCall(broken);
+  assert.equal(broken.attempts, 2);
+});
+
+test('повторяет ответ, если ГигаЧат отрицает доступ к инструментам OpenCode', async t => {
+  const prompts = [];
+  let calls = 0;
+  const request = await startBridge(t, async prompt => {
+    prompts.push(prompt);
+    calls++;
+    if (calls === 1) return 'Я — текстовый ИИ-помощник, у меня нет доступа к файловой системе и shell.';
+    const nonce = prompt.match(/"nonce":"([a-f0-9-]+)"/)[1];
+    return `\`\`\`json\n${JSON.stringify({ type: 'tool_call', nonce, name: 'shell', arguments: shellArguments })}\n\`\`\``;
+  });
+  const result = await request([{ role: 'user', content: 'Проверь окружение.' }], { tools: [shellTool], openCode: true });
+  assertShellCall(result);
+  assert.equal(calls, 2);
+  assert.match(prompts[1], /есть доступ к инструментам OpenCode/);
+});
+
 test('reuses a chat, sends only new turns and instructions, and replays HTTP retries', async t => {
   const calls = [];
   const request = await startBridge(t, async (prompt, signal, chat) => {
@@ -187,6 +222,7 @@ test('sends a tool repair and the tool result without repeating the original pro
   for (const call of calls.slice(1)) {
     assert.doesNotMatch(call.prompt, /Исходные инструкции|"parameters"|Запрос инструментов OpenCode/);
   }
+  assert.match(calls[2].prompt, /Доступные инструменты OpenCode: shell/);
   const nextNonce = calls[2].prompt.match(/"nonce":"([a-f0-9-]+)"/)[1];
   assert.ok(!calls[0].prompt.includes(nextNonce));
 });
