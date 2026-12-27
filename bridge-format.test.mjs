@@ -156,6 +156,24 @@ test('повторяет ответ, если ГигаЧат отрицает д
   assert.match(prompts[1], /есть доступ к инструментам OpenCode/);
 });
 
+test('повторяет ответ, если ГигаЧат выдал стандартную отписку вместо работы', async t => {
+  const prompts = [];
+  let calls = 0;
+  const request = await startBridge(t, async prompt => {
+    prompts.push(prompt);
+    calls++;
+    if (calls === 1) {
+      return 'Как и любая языковая модель, GigaChat не обладает собственным мнением и не транслирует мнение своих разработчиков. Ответ сгенерирован нейросетевой моделью.\n\nГенеративные';
+    }
+    const nonce = prompt.match(/"nonce":"([a-f0-9-]+)"/)[1];
+    return `\`\`\`json\n${JSON.stringify({ type: 'tool_call', nonce, name: 'shell', arguments: shellArguments })}\n\`\`\``;
+  });
+  const result = await request([{ role: 'user', content: 'Исправь скрипт.' }], { tools: [shellTool], openCode: true });
+  assertShellCall(result);
+  assert.equal(calls, 2);
+  assert.match(prompts[1], /Не выводи стандартную отписку/);
+});
+
 test('reuses a chat, sends only new turns and instructions, and replays HTTP retries', async t => {
   const calls = [];
   const request = await startBridge(t, async (prompt, signal, chat) => {
