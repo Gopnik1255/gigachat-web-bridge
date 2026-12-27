@@ -499,23 +499,39 @@ export async function askGigachat(context, prompt, signal, chat, onSent, { guest
     if (maxLength >= 0 && prompt.length > maxLength) {
       throw new BridgeError(413, `Веб-чат принимает до ${maxLength} символов за сообщение. Сократи запрос или начни новый сеанс.`);
     }
-    await fillComposer(page, input, prompt);
-    if (await input.inputValue() !== prompt) {
-      throw new BridgeError(413, 'Веб-чат не принял сообщение целиком. Сократи запрос или начни новый сеанс.');
-    }
-    const previousCount = await page.locator(ASSISTANT).count();
-    signal.throwIfAborted();
+    const submitPrompt = async () => {
+      await fillComposer(page, input, prompt);
+      if (await input.inputValue() !== prompt) {
+        throw new BridgeError(413, 'Веб-чат не принял сообщение целиком. Сократи запрос или начни новый сеанс.');
+      }
+      const count = await page.locator(ASSISTANT).count();
+      signal.throwIfAborted();
+      try {
+        await page.locator(SEND).first().click({ timeout: 12_000 });
+        return count;
+      } catch (error) {
+        if (error.name !== 'TimeoutError') throw error;
+        if (await needsLogin(page, guest)) throw loginRequired(guest);
+        // Кнопка бывает перекрыта баннером или ещё не активна — отправляем с клавиатуры.
+        await input.press('Enter', { timeout: 5_000 }).catch(() => {
+          throw new BridgeError(422, 'Кнопка отправки в ГигаЧате недоступна. Проверь вкладку в Chromium.');
+        });
+        const pending = await input.evaluate(element => element.value.length > 0).catch(() => true);
+        if (!pending) return count;
+        throw new BridgeError(422, 'Сообщение не ушло в ГигаЧат. Проверь вкладку в Chromium.');
+      }
+    };
+    let previousCount;
     try {
-      await page.locator(SEND).first().click({ timeout: 12_000 });
+      previousCount = await submitPrompt();
     } catch (error) {
-      if (error.name !== 'TimeoutError') throw error;
-      if (await needsLogin(page, guest)) throw loginRequired(guest);
-      // Кнопка бывает перекрыта баннером или ещё не активна — отправляем с клавиатуры.
-      await input.press('Enter', { timeout: 5_000 }).catch(() => {
-        throw new BridgeError(422, 'Кнопка отправки в ГигаЧате недоступна. Проверь вкладку в Chromium.');
-      });
-      const pending = await input.evaluate(element => element.value.length > 0).catch(() => true);
-      if (pending) throw new BridgeError(422, 'Сообщение не ушло в ГигаЧат. Проверь вкладку в Chromium.');
+      // После нестандартного ответа сайта (отписка/отказ) кнопка отправки
+      // иногда остаётся заблокированной. Перезагружаем чат и пробуем ещё раз.
+      if (!(error instanceof BridgeError) || error.status !== 422 || attachments?.length) throw error;
+      debugLog('сообщение не ушло, перезагружаю чат и пробую ещё раз');
+      await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await input.waitFor({ state: 'visible', timeout: 12_000 });
+      previousCount = await submitPrompt();
     }
     sent = true;
     if (chat) chat.url = savedChatURL(page.url()) ?? chat.url;
@@ -1176,6 +1192,9 @@ async function browserCompletion(ask, body, signal, { chat, save, reminder, clar
       trace?.reply?.({ kind: 'no_access', reply: retryReply });
       if (failedReply(retryReply)) break;
       result = decode(retryReply);
+    }
+    if (!result.toolCall && protocol && client === 'opencode' && NO_TOOL_ACCESS_TEXT.test(result.answer ?? '')) {
+      throw new BridgeError(502, 'ГигаЧат отказался работать с инструментами OpenCode. Повтори запрос.');
     }
     // Иногда сайт вместо ответа показывает стандартную отписку про языковую
     // модель (часто из-за содержимого больших логов). Это не итоговый ответ.
