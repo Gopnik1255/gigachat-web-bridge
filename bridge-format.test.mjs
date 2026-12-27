@@ -146,7 +146,7 @@ test('повторяет ответ, если ГигаЧат отрицает д
   const request = await startBridge(t, async prompt => {
     prompts.push(prompt);
     calls++;
-    if (calls === 1) return 'Я — текстовый ИИ-помощник, у меня нет доступа к файловой системе и shell.';
+    if (calls === 1) return 'Я — текстовый помощник и не выполняю команды, которые требуют доступа к файловой системе.';
     const nonce = prompt.match(/"nonce":"([a-f0-9-]+)"/)[1];
     return `\`\`\`json\n${JSON.stringify({ type: 'tool_call', nonce, name: 'shell', arguments: shellArguments })}\n\`\`\``;
   });
